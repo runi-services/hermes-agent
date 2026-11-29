@@ -125,11 +125,15 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         on_new_message: Optional[callable] = None,
         on_before_finalize: Optional[Callable[[], Any]] = None,
         initial_reply_to_id: Optional[str] = None,
-        run_still_current: Optional[Callable[[], bool]] = None):
+        run_still_current: Optional[Callable[[], bool]] = None,
+        final_for_message_id: Optional[str] = None):
         self.adapter = adapter
         self.chat_id = chat_id
         self.cfg = config or StreamConsumerConfig()
         self.metadata = metadata
+        self._attribute_final = getattr(adapter, "wants_final_attribution", False) is True
+        self._final_for_message_id = final_for_message_id
+        self._attributed_final_text: Optional[str] = None
         # Hooks (exceptions swallowed): on_new_message per fresh content bubble (next
         # tool-progress bubble goes BELOW it); on_before_finalize once (pause typing).
         self._on_new_message = on_new_message
@@ -282,6 +286,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             meta["expect_edits"] = True
         if final:
             meta["notify"] = True
+            if self._attribute_final:
+                meta["final_for_message_id"] = self._final_for_message_id
         return meta or None
 
     # Read-only views for the gateway (flag semantics: see _clear_turn_final_flags).
@@ -578,7 +584,32 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Async task that drains the queue and edits the platform message. Its sends are pieces of
         one reply the consumer counts itself, so the adapter never files one on its own."""
         with reply_file_off():
-            await self._run_loop()
+            if self._attribute_final:
+                await self._run_attributed_final()
+            else:
+                await self._run_loop()
+
+    async def _run_attributed_final(self) -> None:
+        """A task reply is one final payload, never a preamble, partial edit or split head."""
+        try:
+            while self._run_still_current():
+                tick = self._drain_queue()
+                if tick.got_done:
+                    # A bare finish() signals interruption/error; the outer turn owns that reply.
+                    text = self._display_payload(self._attributed_final_text or "")
+                    if text and not _is_intentional_silence_response(text):
+                        await self._notify_before_finalize()
+                        if self._run_still_current() and await self._first_send(text, finalize=True):
+                            self._mark_final_delivered(record=text)
+                    return
+                self._signal_flush(tick.flush_event)
+                if tick.approval_boundary is not None:
+                    await self._handle_approval_boundary(*tick.approval_boundary)
+                if tick.got_segment_break:
+                    self._reset_segment_state()
+                await asyncio.sleep(0.05)
+        finally:
+            self._wake_flush_waiters()
 
     async def _run_loop(self) -> None:
         self._len_fn, self._safe_limit = self._resolve_length_budget()
@@ -729,7 +760,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 return tick
             kind = item[0] if isinstance(item, tuple) and item else None
             if kind is _FINAL_TEXT:
-                self._adopt_final_text(item[1])
+                if self._attribute_final:
+                    # No-delta and commentary-only turns keep normal final delivery ownership.
+                    if self.stream_deltas_enabled and self._accumulated:
+                        self._attributed_final_text = item[1]
+                else:
+                    self._adopt_final_text(item[1])
             elif kind is _TOOL_PROGRESS:  # keep draining to batch simultaneous lines
                 if self._use_native_streaming:
                     self._tool_progress_lines.append(item[1])

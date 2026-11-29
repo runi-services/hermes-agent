@@ -18,10 +18,12 @@ import threading
 import time
 import urllib.parse
 from collections import OrderedDict, deque
-from concurrent.futures import Future
+from collections.abc import Sequence
+from concurrent.futures import Future, InvalidStateError
 from concurrent.futures import TimeoutError as FuturesTimeout
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Protocol
 
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
@@ -274,8 +276,77 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             self._json(200, getattr(adapter, handler_name)(req_id, params, agent=agent))
 
 
+@dataclass(frozen=True)
+class _WireSnapshot:
+    task_id: str
+    context_id: str
+    artifacts: tuple
+    push_record: Optional[dict] = None
+
+
+_wire_snapshot: contextvars.ContextVar[Optional[_WireSnapshot]] = contextvars.ContextVar("a2a_wire_snapshot", default=None)
+
+
+class _ReplyFuture(Future):
+    """Make the result visible at commit without running Future callbacks under core locks."""
+
+    settlement: Optional[protocol.TaskSettlement] = None
+    _push_record: Optional[dict] = None
+    _defer_callbacks = False
+
+    def _invoke_callbacks(self) -> None:
+        if not self._defer_callbacks:
+            super()._invoke_callbacks()
+
+    def add_done_callback(self, fn) -> None:
+        with self._condition:
+            if self._defer_callbacks or not self.done():
+                self._done_callbacks.append(fn)
+                return
+        super().add_done_callback(fn)
+
+    def _publish_callbacks(self) -> None:
+        with self._condition:
+            self._defer_callbacks = False
+        super()._invoke_callbacks()
+
+
+@dataclass
+class _TaskLife:
+    context_id: str
+    future: _ReplyFuture
+    owner: Optional[TaskSettlementOwner] = None
+    dispatched: bool = False
+
+    def __getitem__(self, index):
+        # Existing progress readers inspect the (context_id, future) pair.
+        return (self.context_id, self.future)[index]
+
+    @property
+    def settled(self) -> Optional[protocol.TaskSettlement]:
+        return self.future.settlement
+
+
+class TaskSettlementOwner(Protocol):
+    def decide_task(self, task_id: str, state: str, text: str, source: str) -> tuple[str, str]:
+        """Propose an outcome without blocking, taking locks, doing I/O or calling the adapter.
+
+        Core holds neither arbitration lock and may discard the proposal if another decision wins.
+        """
+        ...
+
+    def task_settled(self, task_id: str, settlement: protocol.TaskSettlement) -> None:
+        """Optional at runtime; post-commit notification, called outside core locks."""
+        ...
+
+
 class A2AAdapter(BasePlatformAdapter):
     """Inbound A2A server adapter."""
+
+    # Keep owner discovery opt-in unavailable until compatibility qualification is complete.
+    TASK_SETTLEMENT_API = 0
+    wants_final_attribution = True
+    _closing = False
 
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("a2a"))
@@ -308,15 +379,15 @@ class A2AAdapter(BasePlatformAdapter):
         self._watchdog_stop = threading.Event()
         # Per-adapter protocol state (not module-global).
         self.tasks, self._turns, self._rate_limiter = protocol.TaskStore(), protocol.TurnTracker(), protocol.RateLimiter()
-        # Pending reply futures: task_id -> (context_id, Future). _pending_order keeps per-context
-        # FIFO so adapter.send() — which only knows the context — resolves the oldest task.
-        self._pending: dict[str, tuple[str, Future]] = {}
+        # FIFO is only for out-of-band sends, which have no producing message id.
+        self._pending: dict[str, _TaskLife] = {}
         self._pending_order: dict[str, deque[str]] = {}
         # Request ownership outlives reply Futures and also covers synchronous profile forwards.
         self._active_tasks: set[str] = set()
         # Admission ids this process already forwarded; a resend of one is a retry, not a new turn.
         self._forwarded_inputs: OrderedDict[str, None] = OrderedDict()
         self._pending_lock = threading.Lock()
+        self._closing = False
 
     @property
     def name(self) -> str:
@@ -343,6 +414,8 @@ class A2AAdapter(BasePlatformAdapter):
             return False
         self._httpd.daemon_threads = True
         self._httpd.adapter = self  # type: ignore[attr-defined]
+        with self._pending_lock:
+            self._closing = False
         self._server_thread = _daemon_thread(self._httpd.serve_forever, "a2a-http")
         self._watchdog_stop.clear()  # disconnect sets it; reset for reconnection
         self._watchdog_thread = _daemon_thread(self._watchdog_loop, "a2a-watchdog")
@@ -363,17 +436,19 @@ class A2AAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         self._mark_disconnected()
         self._watchdog_stop.set()
+        with self._pending_lock:
+            self._closing = True
+            pending = tuple(self._pending)
         if self._httpd is not None:
             with contextlib.suppress(Exception):
                 self._httpd.shutdown()
                 self._httpd.server_close()
             self._httpd = None
         # Fail any in-flight replies so blocked HTTP threads don't hang.
+        for tid in pending:
+            self.settle_task(tid, protocol.STATE_FAILED, "[agent shutting down]", source="shutdown")
+            self._pop_pending(tid)
         with self._pending_lock:
-            for tid in list(self._pending):
-                self._resolve_locked(tid, protocol.STATE_FAILED, "[agent shutting down]")
-            self._pending.clear()
-            self._pending_order.clear()
             self._active_tasks.clear()
 
     def _watchdog_loop(self) -> None:
@@ -386,14 +461,20 @@ class A2AAdapter(BasePlatformAdapter):
 
     def _fail_orphans_once(self) -> list[str]:
         """Fail stale tasks that no request still owns."""
-        with self._pending_lock:
-            active_tasks = set(self._active_tasks)
         timeout = _orphan_timeout()
-        failed = self.tasks.fail_orphans(timeout, exclude=active_tasks)
-        for tid in failed:
+        cutoff = time.time() - timeout
+        with self._pending_lock, self.tasks._lock:
+            active_tasks = set(self._active_tasks)
+            pending = set(self._pending)
+            stale_pending = [tid for tid in pending - active_tasks
+                             if (rec := self.tasks._scoped(tid)) and rec["created_at"] < cutoff]
+        failed_pending = [tid for tid in stale_pending if self.settle_task(
+            tid, protocol.STATE_FAILED, "[task orphaned — no reply produced]", source="orphan") is not None]
+        failed = self.tasks.fail_orphans(timeout, exclude=active_tasks | pending)
+        protocol.metrics.tasks_failed += len(failed)
+        for tid in failed + failed_pending:
             logger.warning("A2A: orphaned task %s marked failed (timeout %gs)", tid, timeout)
-            protocol.metrics.tasks_failed += 1
-        return failed
+        return failed + failed_pending
 
     def _load_served_agents(self, extra: dict) -> dict[str, dict]:
         """Served-agent routing from ``platforms.a2a.extra.agents`` (top-level ``a2a_served_agents``
@@ -503,11 +584,17 @@ class A2AAdapter(BasePlatformAdapter):
             logger.debug("A2A: tool registry unavailable for Agent Card", exc_info=True)
         return protocol.skills_from_toolsets(configured or [])
 
-    def _add_pending(self, task_id: str, context_id: str) -> Future:
-        fut: Future = Future()
-        with self._pending_lock:
+    def _add_pending(self, task_id: str, context_id: str) -> Optional[_ReplyFuture]:
+        # A pending lifetime always has a store row. Some direct callers register here.
+        if self.tasks.get(task_id) is None:
+            self.tasks.create(task_id, context_id, "")
+        fut = _ReplyFuture()
+        with self._pending_lock, self.tasks._lock:
+            rec = self.tasks._scoped(task_id)
+            if self._closing or rec is None or rec["state"] in protocol.SETTLEMENT_STATES:
+                return None
             self._active_tasks.add(task_id)
-            self._pending[task_id] = (context_id, fut)
+            self._pending[task_id] = _TaskLife(context_id, fut)
             self._pending_order.setdefault(context_id, deque()).append(task_id)
         return fut
 
@@ -536,35 +623,141 @@ class A2AAdapter(BasePlatformAdapter):
         with self._pending_lock:
             self._active_tasks.discard(task_id)
             entry = self._pending.pop(task_id, None)
-            order = self._pending_order.get(entry[0]) if entry else None
+            if entry is None:
+                return
+            order = self._pending_order.get(entry.context_id)
             if order and task_id in order:
                 order.remove(task_id)
             if order is not None and not order:
-                self._pending_order.pop(entry[0], None)
+                self._pending_order.pop(entry.context_id, None)
 
-    def _resolve_locked(self, task_id: str, state: str, text: str) -> bool:
-        entry = self._pending.get(task_id)
-        if not entry or entry[1].done():
-            return False
-        entry[1].set_result((state, text))
-        return True
+    @staticmethod
+    def _normalize_outcome(state: str, text: str) -> tuple[str, str]:
+        text = security.redact_outbound(text or "")
+        stripped = text.lstrip()
+        if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
+            return protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
+        return state, text
 
-    def _resolve_task(self, task_id: str, state: str, text: str) -> bool:
+    def claim_task_settlement(self, task_id: str, owner: TaskSettlementOwner, *, exclusive: bool = False) -> bool:
+        """Claim a pending task before it is dispatched to the gateway."""
         with self._pending_lock:
-            return self._resolve_locked(task_id, state, text)
+            life = self._pending.get(task_id)
+            if (owner is None or self._closing or life is None or life.dispatched or life.owner is not None
+                    or life.future.done()):
+                return False
+            if exclusive and any(
+                tid != task_id and not self._pending[tid].future.done()
+                for tid in self._pending_order.get(life.context_id, ())
+            ):
+                return False
+            life.owner = owner
+            return True
 
-    def _resolve_oldest_for_context(self, context_id: str, state: str, text: str) -> bool:
-        with self._pending_lock:
-            return any(self._resolve_locked(tid, state, text) for tid in self._pending_order.get(context_id, ()))
+    def _owner_outcome(self, owner: TaskSettlementOwner, task_id: str, state: str,
+                       text: str, source: str) -> tuple[str, str]:
+        try:
+            result = owner.decide_task(task_id, state, text, source)
+            if (isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], str)
+                    and result[0] in protocol.SETTLEMENT_STATES and isinstance(result[1], str)):
+                if result == (state, text):
+                    return state, text
+                return self._normalize_outcome(*result)
+        except Exception:
+            logger.warning("A2A: settlement owner decision failed for task %s", task_id, exc_info=True)
+        return protocol.STATE_FAILED, "[task settlement owner failed]"
+
+    def settle_task(self, task_id: str, state: str, text: str, *, source: str,
+                    artifacts: tuple = (), require_context_quiet: bool = False,
+                    decided_by: Optional[TaskSettlementOwner] = None) -> Optional[protocol.TaskSettlement]:
+        """Commit one exact-task outcome, or return None if it lost arbitration."""
+        if source not in protocol.SETTLEMENT_SOURCES or state not in protocol.SETTLEMENT_STATES:
+            return None
+        hard = source in protocol.HARD_SOURCES
+        if hard and state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+            return None
+        state, text = self._normalize_outcome(state, text)
+        while True:
+            with self._pending_lock:
+                life = self._pending.get(task_id)
+                if life is None or life.future.done():
+                    return None
+                owner = life.owner
+                if decided_by is not None and decided_by is not owner:
+                    return None
+            result = (state, text)
+            if owner is not None and decided_by is None:
+                result = self._owner_outcome(owner, task_id, state, text, source)
+                if hard and result[0] in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
+                    result = (state, text)
+            decision = protocol.TaskSettlement(task_id, *result, source, artifacts)
+            future = life.future
+            with self._pending_lock:
+                if self._pending.get(task_id) is not life or life.settled is not None:
+                    return None
+                if life.owner is not owner:
+                    continue  # Intake claimed this lifetime while the proposal was prepared.
+                # Prevent direct Future cancellation from racing the atomic publication.
+                with self.tasks._lock, future._condition:
+                    if future.done():
+                        return None
+                    # Keep the push record through this request even if retention evicts it at commit.
+                    record = self.tasks._scoped(task_id)
+                    watchers = self.tasks._commit_settlement_locked(decision, require_context_quiet=require_context_quiet)
+                    if watchers is None:
+                        return None
+                    future._push_record = record
+                    future.settlement = decision
+                    future._defer_callbacks = True
+                    future.set_result((decision.state, decision.text))
+                break
+        future._publish_callbacks()
+        self._notify_watchers(watchers, decision)
+        if owner is not None:
+            try:
+                notify = getattr(owner, "task_settled", None)
+                if notify is not None:
+                    notify(task_id, decision)
+            except Exception:
+                logger.warning("A2A: settlement owner notification failed for task %s", task_id, exc_info=True)
+        return decision
+
+    @staticmethod
+    def _notify_watchers(watchers: Sequence[Future], decision: protocol.TaskSettlement) -> None:
+        for future in watchers:
+            with contextlib.suppress(InvalidStateError):
+                future.set_result((decision.state, decision.text))
+
+    def _resolve_task(self, task_id: str, state: str, text: str, *, source: str = "processing_complete") -> bool:
+        """Compatibility shim for callers resolving an exact task (no core lock held)."""
+        return self.settle_task(task_id, state, text, source=source) is not None
+
+    def _settle_without_waiter(self, task_id: str, state: str, text: str, *, source: str,
+                               finished_future: Optional[_ReplyFuture] = None) -> Optional[protocol.TaskSettlement]:
+        """Commit a store-only outcome, including an already resolved legacy Future."""
+        decision = protocol.TaskSettlement(task_id, state, text, source)
+        with self._pending_lock, self.tasks._lock:
+            if (life := self._pending.get(task_id)) is not None:
+                if (life.future is not finished_future or not life.future.done()
+                        or life.settled is not None or life.owner is not None):
+                    return None
+            watchers = self.tasks._commit_settlement_locked(decision)
+            if watchers is None:
+                return None
+        self._notify_watchers(watchers, decision)
+        return decision
 
     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
         return tuple(str((agent or self._agents[""]).get(k) or "") for k in ("slug", "tenant"))
 
     def _end_task(self, rec: dict, state: str, text: str, stored_reply: str = "") -> tuple[dict, None]:
         """Complete a task immediately (rejected / not ready) and build its terminal Task."""
-        self.tasks.complete(rec["task_id"], state, stored_reply)
+        task_id = rec["task_id"]
+        if self._settle_without_waiter(task_id, state, stored_reply, source="processing_complete") is None:
+            if stored := self.tasks.get(task_id):
+                return protocol.TaskStore.to_task(stored), None
         protocol.metrics.tasks_failed += state == protocol.STATE_FAILED
-        return protocol.build_task(rec["task_id"], rec["context_id"], state, text, created_at=rec["created_iso"]), None
+        return protocol.build_task(task_id, rec["context_id"], state, text, created_at=rec["created_iso"]), None
 
     def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None) -> tuple[Optional[dict], Optional[dict]]:
         """Validate, register, and dispatch an inbound message (HTTP worker thread). Returns
@@ -610,6 +803,11 @@ class A2AAdapter(BasePlatformAdapter):
             self._activate_task(task_id)
             try:
                 reply, state = self._forward_to_profile(agent, peer, context_id, framed, input_id=input_id or task_id)
+                decision = self._settle_without_waiter(task_id, state, reply, source="processing_complete")
+                if decision is not None:
+                    state, reply = decision.state, decision.text
+                elif stored := self.tasks.get(task_id):
+                    state, reply = stored["state"], stored["reply"]
                 self._record_outcome(task_id, context_id, peer, state, reply)
                 return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
             finally:
@@ -617,18 +815,34 @@ class A2AAdapter(BasePlatformAdapter):
         if self._loop is None or self._message_handler is None:
             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
         fut = self._add_pending(task_id, context_id)
+        if fut is None:
+            return self._end_task(rec, protocol.STATE_FAILED, "[agent shutting down]")
+        pending = {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut,
+                   "created_iso": rec["created_iso"], "started": time.time()}
         event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
+        dispatch = None
         try:
-            asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+            dispatch = self.handle_message(event)
+            with self._pending_lock:
+                life = self._pending.get(task_id)
+                if not self._closing and life is not None and not fut.done():
+                    life.dispatched = True
+                    ready = True
+                else:
+                    ready = False
+            if ready:
+                asyncio.run_coroutine_threadsafe(dispatch, self._loop)
+            else:
+                dispatch.close()
         except Exception as e:
-            msg = security.redact_outbound(f"Dispatch failed: {e}")
-            try:
-                return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
-            finally:
-                self._pop_pending(task_id)
+            if dispatch is not None:
+                dispatch.close()
+            self.settle_task(task_id, protocol.STATE_FAILED, f"Dispatch failed: {e}", source="processing_complete")
+            state, reply = self._finalize_task(pending, protocol.STATE_FAILED, "[agent dispatch failed]")
+            return self._build_reply_task(pending, state, reply), None
         self.tasks.set_state(task_id, protocol.STATE_WORKING)
-        return None, {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
+        return None, pending
 
     def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str,
                             *, input_id: Optional[str] = None) -> tuple[str, str]:
@@ -656,8 +870,8 @@ class A2AAdapter(BasePlatformAdapter):
                 protocol.STATE_COMPLETED if completed else protocol.STATE_FAILED)
 
     def _record_outcome(self, task_id: str, context_id: str, peer: str, state: str, reply: str,
-                        started: Optional[float] = None) -> None:
-        """Persist + audit + count a finished task, mark it terminal, and fire its push callback."""
+                        started: Optional[float] = None, *, artifacts: tuple = (), push_record: Optional[dict] = None) -> None:
+        """Persist, audit and count a settled task, then fire its push callback."""
         protocol.persist_message(context_id, "agent", reply, task_id)
         security.audit("outbound", peer, task_id, reply)
         m = protocol.metrics
@@ -667,21 +881,63 @@ class A2AAdapter(BasePlatformAdapter):
                 m.record_latency(time.time() - started)
         else:
             m.tasks_failed += 1
-        self.tasks.complete(task_id, state, reply)
-        self._send_push_notification(task_id, context_id, reply, state)
+        with self._wire_artifact_snapshot(task_id, context_id, artifacts, push_record):
+            self._send_push_notification(task_id, context_id, reply, state)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _wire_artifact_snapshot(task_id: str, context_id: str, artifacts: tuple, push_record: Optional[dict] = None):
+        # Preserve the old transport hook signatures without depending on retention for an in-flight reply.
+        token = _wire_snapshot.set(_WireSnapshot(task_id, context_id, artifacts, push_record))
+        try:
+            yield
+        finally:
+            _wire_snapshot.reset(token)
+
+    @staticmethod
+    def _matching_wire_snapshot(task_id: str, context_id: str) -> Optional[_WireSnapshot]:
+        snapshot = _wire_snapshot.get()
+        if snapshot is not None and (snapshot.task_id, snapshot.context_id) == (task_id, context_id):
+            return snapshot
+        return None
+
+    def _wire_reply_artifacts(self, task_id: str, context_id: str) -> tuple:
+        if (record := self.tasks.get(task_id)) is not None:
+            return tuple(record.get("settled_artifacts", ())) if record["context_id"] == context_id else ()
+        if snapshot := self._matching_wire_snapshot(task_id, context_id):
+            return snapshot.artifacts
+        return ()
+
+    @staticmethod
+    def _reply_artifacts(pending: dict) -> tuple:
+        if decision := pending["future"].settlement:
+            return decision.artifacts
+        return ()
+
+    def _build_reply_task(self, pending: dict, state: str, reply: str) -> dict:
+        return protocol.build_task(pending["task_id"], pending["context_id"], state, reply,
+                                   created_at=pending["created_iso"], artifacts=self._reply_artifacts(pending))
 
     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
-        """Record a dispatched task's outcome; returns (state, reply) after redaction and
-        input-required detection (a leading marker flags a clarification request)."""
+        """Record the winning outcome and retire the request's lifetime."""
         task_id, context_id, peer = pending["task_id"], pending["context_id"], pending["peer"]
+        future = pending["future"]
         try:
-            reply = security.redact_outbound(reply or "")
-            stripped = reply.lstrip()
-            if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
-                state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
-            self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
+            if (decision := future.settlement) is not None:
+                state, reply = decision.state, decision.text
+            else:
+                # A directly resolved legacy Future has no decision. Never override a store winner.
+                state, reply = self._normalize_outcome(state, reply)
+                legacy = self._settle_without_waiter(task_id, state, reply, source="processing_complete", finished_future=future)
+                if legacy is not None:
+                    state, reply = legacy.state, legacy.text
+                elif (record := self.tasks.get(task_id)) is not None:
+                    state, reply = record["state"], record["reply"]
+            self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"],
+                                 artifacts=self._reply_artifacts(pending), push_record=future._push_record)
             return state, reply
         finally:
+            future._push_record = None
             self._pop_pending(task_id)
 
     @staticmethod
@@ -689,8 +945,9 @@ class A2AAdapter(BasePlatformAdapter):
         """Block until ``fut`` resolves or ``deadline`` passes (-> ``on_timeout``). ``keepalive`` runs
         every _SSE_KEEPALIVE seconds while waiting; if it raises, the client is gone and we stop."""
         while True:
+            remaining = max(0.0, deadline - time.time())
             try:
-                return fut.result(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
+                return fut.result(timeout=min(_SSE_KEEPALIVE, remaining) if keepalive else remaining)
             except FuturesTimeout:
                 if time.time() >= deadline:
                     return on_timeout
@@ -703,14 +960,23 @@ class A2AAdapter(BasePlatformAdapter):
                 return on_timeout
 
     def _await_reply(self, pending: dict, keepalive=None) -> tuple[str, str]:
-        return self._await_future(pending["future"], pending["started"] + _reply_timeout(), keepalive,
-                                  (protocol.STATE_FAILED, "[agent did not reply in time]"))
+        future = pending["future"]
+        state, text = self._await_future(future, pending["started"] + _reply_timeout(), keepalive,
+                                         (protocol.STATE_FAILED, "[agent did not reply in time]"))
+        if not future.done():
+            source = "disconnect" if text == "[client disconnected]" else "timeout"
+            self.settle_task(pending["task_id"], state, text, source=source)
+        if (decision := future.settlement) is not None:
+            return decision.state, decision.text
+        if future.done() and not future.cancelled() and future.exception() is None:
+            return future.result()
+        return state, text
 
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
         task, pending = self._prepare_task(params, peer, agent=agent)
         if task is None:
             state, reply = self._finalize_task(pending, *self._await_reply(pending))
-            task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply, created_at=pending["created_iso"])
+            task = self._build_reply_task(pending, state, reply)
         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
 
     @staticmethod
@@ -734,8 +1000,14 @@ class A2AAdapter(BasePlatformAdapter):
         """Emit the final artifact/status events and the closure marker. ``req_id`` threads into the
         JSON-RPC SSE envelope (§9.4)."""
         completed = bool(reply) and state == protocol.STATE_COMPLETED
-        events = ([protocol.artifact_update(task_id, context_id, reply)] if completed else []) + [
-            protocol.status_update(task_id, context_id, state, "" if completed else reply)]
+        artifacts = self._wire_reply_artifacts(task_id, context_id) if state == protocol.STATE_COMPLETED else ()
+        if artifacts:
+            rendered = protocol.build_task(task_id, context_id, state, reply, artifacts=artifacts)
+            events = [protocol.artifact_update(task_id, context_id, artifact=artifact)
+                      for artifact in rendered.get("artifacts", ())]
+        else:
+            events = [protocol.artifact_update(task_id, context_id, reply)] if completed else []
+        events.append(protocol.status_update(task_id, context_id, state, "" if completed else reply))
         for ev in events:
             self._sse_write(handler, protocol.sse_data(ev, req_id))
         self._sse_write(handler, protocol.sse_done())
@@ -748,17 +1020,21 @@ class A2AAdapter(BasePlatformAdapter):
         try:
             terminal, pending = self._prepare_task(params, peer, agent=agent)
             if terminal is not None:
-                return self._emit_terminal(handler, terminal["id"], terminal["contextId"], terminal["status"]["state"],
-                                           protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}), req_id=req_id)
+                with self._wire_artifact_snapshot(terminal["id"], terminal["contextId"], tuple(terminal.get("artifacts", ()))):
+                    return self._emit_terminal(handler, terminal["id"], terminal["contextId"], terminal["status"]["state"],
+                                               protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}), req_id=req_id)
             task_id, context_id = pending["task_id"], pending["context_id"]
             submitted = protocol.build_task(task_id, context_id, protocol.STATE_SUBMITTED, created_at=pending["created_iso"])
             self._sse_write(handler, protocol.sse_data(protocol.stream_task(submitted), req_id))
             self._sse_write(handler, protocol.sse_data(protocol.status_update(task_id, context_id, protocol.STATE_WORKING), req_id))
             state, reply = self._finalize_task(pending, *self._await_reply(pending, keepalive=self._keepalive(handler)))
+            artifacts = self._reply_artifacts(pending)
             pending = None
-            self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
+            with self._wire_artifact_snapshot(task_id, context_id, artifacts):
+                self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
         except (BrokenPipeError, ConnectionResetError):
             if pending is not None:
+                self.settle_task(pending["task_id"], protocol.STATE_FAILED, "[client disconnected]", source="disconnect")
                 self._finalize_task(pending, protocol.STATE_FAILED, "[client disconnected]")
             logger.debug("A2A: stream client disconnected")
 
@@ -773,7 +1049,8 @@ class A2AAdapter(BasePlatformAdapter):
                 return self._sse_write(handler, protocol.sse_done())
             state, reply = self._await_future(fut, time.time() + _reply_timeout(), self._keepalive(handler),
                                               (rec["state"], rec.get("reply", "")))
-            self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id)
+            with self._wire_artifact_snapshot(task_id, rec["context_id"], fut.artifacts):
+                self._emit_terminal(handler, task_id, rec["context_id"], state, reply, req_id=req_id)
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("A2A: subscribe client disconnected")
 
@@ -803,13 +1080,15 @@ class A2AAdapter(BasePlatformAdapter):
         task_id, rec, error = self._find_task(req_id, params, agent)
         if error:
             return error
-        if rec["state"] in protocol.TERMINAL_STATES:
-            return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {rec['state']}")
-        self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+        proposal = (task_id, protocol.STATE_CANCELED, "")
+        decision = (self._settle_without_waiter(*proposal, source="cancel")
+                    or self.settle_task(*proposal, source="cancel"))
+        if decision is None:
+            current = self.tasks.get(task_id, *self._scope_for_agent(agent)) or rec
+            return _err(req_id, protocol.ERR_TASK_NOT_CANCELABLE, f"task {task_id} already {current['state']}")
         self._turns.reset(rec["context_id"])
-        self._resolve_task(task_id, protocol.STATE_CANCELED, "")
-        rec = self.tasks.get(task_id, *self._scope_for_agent(agent)) or rec
-        return _ok(req_id, protocol.TaskStore.to_task(rec))
+        return _ok(req_id, protocol.build_task(task_id, rec["context_id"], decision.state, decision.text,
+                                             created_at=rec["created_iso"]))
 
     def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None) -> None:
         """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
@@ -852,12 +1131,21 @@ class A2AAdapter(BasePlatformAdapter):
             logger.warning("A2A: push notification for task %s " + msg, task_id, *args)
 
         callback_url = self.tasks.pop_push_url(task_id)
+        if not callback_url and (snapshot := self._matching_wire_snapshot(task_id, context_id)) is not None:
+            # An evicted record still carries its last config, including any prior delete or consume.
+            with self.tasks._lock:
+                if (record := snapshot.push_record) is not None and self.tasks._scoped(task_id) is None:
+                    callback_url, record["push_url"] = record["push_url"], ""
         if not callback_url:
             return
         scope, localhost_mode = self._scope_ctx.copy(), self._security_context.localhost_only()
         if not scope.run(security.is_safe_callback_url, callback_url, localhost_mode=localhost_mode):
             return fail("blocked — unsafe callback URL: %s", callback_url)
-        payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
+        artifacts = self._wire_reply_artifacts(task_id, context_id) if state == protocol.STATE_COMPLETED else ()
+        if artifacts:
+            payload = protocol.stream_task(protocol.build_task(task_id, context_id, state, reply, artifacts=artifacts))
+        else:
+            payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
         headers = {"Content-Type": "application/json"}
         if signature := self._security_context.sign_push_payload(payload):
             headers["X-A2A-Signature"] = signature
@@ -872,13 +1160,21 @@ class A2AAdapter(BasePlatformAdapter):
         logger.debug("A2A: push notification sent for task %s", task_id)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None):
-        """Fulfil the oldest pending reply Future for this context (``chat_id`` = A2A context id).
-        Only sends carrying ``metadata['notify']`` (the base adapter's final-reply marker) satisfy
-        the caller; progress/status/preview sends must not."""
-        if not (metadata or {}).get("notify"):
+        """Settle the producing task; only unattributed finals may use the context FIFO."""
+        metadata = metadata or {}
+        if not metadata.get("notify"):
             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
-        elif not self._resolve_oldest_for_context(chat_id, protocol.STATE_COMPLETED, content or ""):
-            logger.debug("A2A: send() for context %s had no pending waiter", chat_id)  # late chunk / out-of-band
+        else:
+            with self._pending_lock:
+                if "final_for_message_id" in metadata:
+                    tid = metadata["final_for_message_id"]
+                    life = self._pending.get(tid) if isinstance(tid, str) else None
+                    candidates = (tid,) if life is not None and life.context_id == chat_id else ()
+                else:
+                    candidates = tuple(self._pending_order.get(chat_id, ()))
+            if not any(self.settle_task(tid, protocol.STATE_COMPLETED, content, source="final_send")
+                       for tid in candidates):
+                logger.debug("A2A: final for context %s had no eligible waiter", chat_id)
         return SendResult(success=True, message_id=str(int(time.time() * 1000)))
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -892,15 +1188,15 @@ class A2AAdapter(BasePlatformAdapter):
         cancellations, empty runs, or a reply the gateway already streamed to the user) so the
         HTTP thread returns promptly."""
         task_id = str(getattr(event, "message_id", "") or "")
-        if task_id:
-            # A streamed turn never calls send() with notify=True (the gateway suppresses the
-            # normal final send once streaming delivered the body), so the SUCCESS default must
-            # not resolve with "" — that strands every A2A streaming reply as an empty completed
-            # task (#116944). _streamed_final_response is the same stash _final_text_for_post_turn_hooks
-            # reads for /goal and /loop.
-            _streamed = getattr(event, "_streamed_final_response", "")
-            default = (protocol.STATE_COMPLETED, _streamed if isinstance(_streamed, str) else "")
-            self._resolve_task(task_id, *{
-                ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),
-                ProcessingOutcome.CANCELLED: (protocol.STATE_CANCELED, ""),
-            }.get(outcome, default))
+        chain = getattr(event, "queued_chain_message_ids", ())
+        # A streamed response may have no separate final send. Never copy its text to other tasks.
+        streamed = getattr(event, "_streamed_final_response", "")
+        streamed_for = getattr(event, "ledger_message_id", None) or task_id
+        for tid in dict.fromkeys((task_id, *chain)):
+            if tid:
+                default = (protocol.STATE_COMPLETED, streamed if tid == streamed_for and isinstance(streamed, str) else "")
+                state, text = {
+                    ProcessingOutcome.FAILURE: (protocol.STATE_FAILED, "[agent processing failed]"),
+                    ProcessingOutcome.CANCELLED: (protocol.STATE_CANCELED, ""),
+                }.get(outcome, default)
+                self.settle_task(tid, state, text, source="processing_complete")

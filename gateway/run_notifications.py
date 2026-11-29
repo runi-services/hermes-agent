@@ -270,6 +270,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 if thread_metadata is not None
                 else self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
             )
+            if (_thread_meta and _thread_meta.get("notify") and isinstance(adapter, BasePlatformAdapter)
+                    and adapter.wants_final_attribution is True):
+                _thread_meta = adapter._final_send_metadata(event, _thread_meta)
             chat_id = event.source.chat_id
             # Images go out as one batch (e.g. Signal's multi-attachment RPC) unless [[as_document]].
             def _is_photo(media_path: str, is_voice: bool) -> bool:

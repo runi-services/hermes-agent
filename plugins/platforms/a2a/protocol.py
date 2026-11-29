@@ -12,13 +12,18 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Optional
 
 from gateway.platforms._shared import coerce_port as _coerce_int
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
+
+from .security import redact_outbound
 
 PROTOCOL_VERSION = "1.0"
 
@@ -195,14 +200,31 @@ def extract_context_id(params: dict) -> str:
     return (str(msg.get("contextId") or "") if isinstance(msg, dict) else "") or str(params.get("contextId") or "")
 
 
-def build_task(task_id: str, context_id: str, state: str, agent_text: str = "", *, created_at: str = "") -> dict:
+def _artifact_json(value: Any) -> Any:
+    """Copy frozen artifact containers into ordinary ProtoJSON containers."""
+    if isinstance(value, Mapping):
+        return {key: _artifact_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_artifact_json(item) for item in value]
+    return value
+
+
+def build_task(task_id: str, context_id: str, state: str, agent_text: str = "", *, created_at: str = "",
+               artifacts: Sequence[Mapping[str, Any]] = ()) -> dict:
     """A2A v1.0 Task. ``created_at`` is accepted but NOT serialized: the v1.0 Task proto has no
     createdAt and strict ProtoJSON parsers (a2a-sdk) reject unknown fields."""
     task: dict[str, Any] = {"id": task_id, "contextId": context_id, "status": {"state": state, "timestamp": now_iso()}}
     if agent_text:
         task["status"]["message"] = text_message(ROLE_AGENT, agent_text, context_id)
-        if state == STATE_COMPLETED:
-            task["artifacts"] = [{"artifactId": uuid.uuid4().hex, "parts": [text_part(agent_text)]}]
+    if state == STATE_COMPLETED:
+        wire_artifacts = [_artifact_json(artifact) for artifact in artifacts]
+        if agent_text and not any(
+            part.get("text") == agent_text
+            for artifact in wire_artifacts for part in artifact.get("parts", ())
+        ):
+            wire_artifacts.insert(0, {"artifactId": uuid.uuid4().hex, "parts": [text_part(agent_text)]})
+        if wire_artifacts:
+            task["artifacts"] = wire_artifacts
     return task
 
 
@@ -214,10 +236,12 @@ def status_update(task_id: str, context_id: str, state: str, text: str = "") -> 
     return {"statusUpdate": {"taskId": task_id, "contextId": context_id, "status": status}}
 
 
-def artifact_update(task_id: str, context_id: str, text: str) -> dict:
+def artifact_update(task_id: str, context_id: str, text: str = "", *,
+                    artifact: Mapping[str, Any] | None = None) -> dict:
     """v1.0 StreamResponse with an artifactUpdate member."""
-    artifact = {"artifactId": uuid.uuid4().hex, "parts": [text_part(text)]}
-    return {"artifactUpdate": {"taskId": task_id, "contextId": context_id, "artifact": artifact}}
+    wire_artifact = (_artifact_json(artifact) if artifact is not None
+                     else {"artifactId": uuid.uuid4().hex, "parts": [text_part(text)]})
+    return {"artifactUpdate": {"taskId": task_id, "contextId": context_id, "artifact": wire_artifact}}
 
 
 def sse_data(payload: dict, req_id: Any = None) -> str:
@@ -302,6 +326,54 @@ class Metrics:
 metrics = Metrics()
 
 
+SETTLEMENT_STATES = TERMINAL_STATES | {STATE_INPUT_REQUIRED}
+HARD_SOURCES = frozenset({"timeout", "disconnect", "cancel", "shutdown", "orphan"})
+SETTLEMENT_SOURCES = HARD_SOURCES | {"final_send", "processing_complete", "reply"}
+
+
+def _freeze_artifact_value(value: Any) -> Any:
+    """Snapshot JSON containers; redact text parts without rewriting opaque file bytes."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({
+            key: redact_outbound(item) if key == "text" and isinstance(item, str)
+            else _freeze_artifact_value(item)
+            for key, item in value.items()
+        })
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_artifact_value(item) for item in value)
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    raise TypeError("A2A artifacts must contain JSON values")
+
+
+@dataclass(frozen=True)
+class TaskSettlement:
+    """Redacted, immutable outcome candidate; construct before acquiring core locks."""
+
+    task_id: str
+    state: str
+    text: str
+    source: str
+    artifacts: tuple[Mapping[str, Any], ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", redact_outbound(self.text or ""))
+        artifacts = ()
+        if self.state == STATE_COMPLETED and self.source in ("reply", "final_send"):
+            artifacts = tuple(_freeze_artifact_value(artifact) for artifact in self.artifacts)
+        object.__setattr__(self, "artifacts", artifacts)
+
+
+class _TaskWatcher(Future):
+    """Retain wire artifacts without changing the legacy (state, reply) result."""
+
+    _artifacts: Sequence[Mapping[str, Any]] = ()
+
+    @property
+    def artifacts(self) -> tuple[dict, ...]:
+        return tuple(_artifact_json(artifact) for artifact in self._artifacts)
+
+
 class TaskStore:
     """In-memory A2A tasks, kept after completion for tasks/get. Records carry agent slug +
     tenant; readers pass a scope and get not-found outside it (spec authz rule)."""
@@ -310,12 +382,16 @@ class TaskStore:
 
     def __init__(self) -> None:
         self._tasks: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._watchers: dict[str, list[Future]] = {}
+        self._watchers: dict[str, list[_TaskWatcher]] = {}
         self._lock = threading.Lock()
 
     @staticmethod
     def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "") -> bool:
         return not ((agent_slug and rec.get("agent_slug", "") != agent_slug) or (tenant and rec.get("tenant", "") != tenant))
+
+    @staticmethod
+    def _snapshot(rec: dict) -> dict:
+        return dict(rec, settled_artifacts=_artifact_json(rec["settled_artifacts"]))
 
     def _scoped(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
         """Live record if visible in scope. Caller holds the lock."""
@@ -338,14 +414,15 @@ class TaskStore:
                input_id: str = "") -> dict:
         """``input_id``: the owner admission a forwarded task was sent as (empty for local tasks)."""
         rec = {"task_id": task_id, "context_id": context_id, "peer": peer, "agent_slug": agent_slug or "", "tenant": tenant or "",
-               "input_id": input_id, "state": STATE_SUBMITTED, "reply": "", "created_at": time.time(), "created_iso": now_iso(), "push_url": "", "push_config_id": ""}
+               "input_id": input_id, "state": STATE_SUBMITTED, "reply": "", "settled_artifacts": [],
+               "created_at": time.time(), "created_iso": now_iso(), "push_url": "", "push_config_id": ""}
         with self._lock:
             self._tasks[task_id] = rec
-        return dict(rec)
+            return self._snapshot(rec)
 
     def set_state(self, task_id: str, state: str) -> None:
         with self._lock:
-            if (rec := self._tasks.get(task_id)) and rec["state"] not in TERMINAL_STATES:
+            if (rec := self._tasks.get(task_id)) and rec["state"] not in SETTLEMENT_STATES:
                 rec["state"] = state
 
     def set_push_config(self, task_id: str, url: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
@@ -380,29 +457,61 @@ class TaskStore:
 
     def get(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
         with self._lock:
-            return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant)) else None
+            return self._snapshot(rec) if (rec := self._scoped(task_id, agent_slug, tenant)) else None
+
+    def _commit_settlement_locked(self, decision: TaskSettlement,
+                                  require_context_quiet: bool = False) -> list[_TaskWatcher] | None:
+        """Commit under the store lock and detach watchers for the caller to resolve after unlock.
+
+        A refusal leaves the record and watchers untouched. An empty list is a successful commit.
+        """
+        if decision.state not in SETTLEMENT_STATES or decision.source not in SETTLEMENT_SOURCES:
+            return None
+        if (decision.source in HARD_SOURCES
+                and decision.state in (STATE_COMPLETED, STATE_INPUT_REQUIRED)):
+            return None
+        rec = self._tasks.get(decision.task_id)
+        if not rec or rec["state"] in SETTLEMENT_STATES:
+            return None
+        if require_context_quiet and any(
+            other is not rec and other["context_id"] == rec["context_id"]
+            and other["state"] not in SETTLEMENT_STATES
+            for other in self._tasks.values()
+        ):
+            return None
+        return self._finish_locked(rec, decision.state, decision.text, decision.artifacts)
+
+    def _finish_locked(self, rec: dict, state: str, reply: str,
+                       artifacts: tuple[Mapping[str, Any], ...] = ()) -> list[_TaskWatcher]:
+        # State, text and the full file identity become visible in the same locked update.
+        settled_artifacts = _artifact_json(artifacts)
+        rec.update(state=state, reply=reply, settled_artifacts=settled_artifacts, completed_at=time.time())
+        watchers = self._watchers.pop(rec["task_id"], [])
+        for watcher in watchers:
+            watcher._artifacts = settled_artifacts
+        self._trim_locked()
+        return watchers
 
     def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
         """Transition a task to a terminal state. Idempotent."""
         with self._lock:
             rec = self._tasks.get(task_id)
-            if not rec or rec["state"] in TERMINAL_STATES:
+            if not rec or rec["state"] in SETTLEMENT_STATES:
                 return None
-            rec.update(state=state, reply=reply, completed_at=time.time())
-            watchers = self._watchers.pop(task_id, [])
-            self._trim_locked()
-            out = dict(rec)
+            watchers = self._finish_locked(rec, state, reply)
+            out = self._snapshot(rec)
         for fut in watchers:
             if not fut.done():
                 fut.set_result((state, reply))
         return out
 
-    def watch(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[Future]:
+    def watch(self, task_id: str, agent_slug: str = "", tenant: str = "") -> _TaskWatcher | None:
         with self._lock:
             if not (rec := self._scoped(task_id, agent_slug, tenant)):
                 return None
-            fut: Future = Future()
-            if rec["state"] in TERMINAL_STATES:
+            fut = _TaskWatcher()
+            if rec["state"] in SETTLEMENT_STATES:
+                fut._artifacts = rec["settled_artifacts"]
                 fut.set_result((rec["state"], rec.get("reply", "")))
             else:
                 self._watchers.setdefault(task_id, []).append(fut)
@@ -414,11 +523,11 @@ class TaskStore:
         ``(records, next_offset, total)`` with ``with_total`` (v1.0 ListTasks totalSize)."""
         page_size = max(1, min(int(page_size or 50), 100))
         with self._lock:
-            recs = [dict(r) for r in reversed(self._tasks.values())
+            recs = [r for r in reversed(self._tasks.values())
                     if self._in_scope(r, agent_slug, tenant)
                     and (not context_id or r["context_id"] == context_id) and (not state or r["state"] == state)]
-        total = len(recs)
-        page = recs[offset:offset + page_size]
+            total = len(recs)
+            page = [self._snapshot(r) for r in recs[offset:offset + page_size]]
         next_offset = offset + page_size if offset + page_size < total else 0
         return (page, next_offset, total) if with_total else (page, next_offset)
 
@@ -426,20 +535,21 @@ class TaskStore:
         excluded = exclude or set()
         with self._lock:
             stale = [tid for tid, rec in self._tasks.items()
-                     if tid not in excluded and rec["state"] not in TERMINAL_STATES
+                     if tid not in excluded and rec["state"] not in SETTLEMENT_STATES
                      and time.time() - rec["created_at"] > timeout_seconds]
         return [tid for tid in stale if self.complete(tid, STATE_FAILED, "[task orphaned — no reply produced]")]
 
     def _trim_locked(self) -> None:
-        terminal = [tid for tid, rec in self._tasks.items() if rec["state"] in TERMINAL_STATES]
+        terminal = [tid for tid, rec in self._tasks.items() if rec["state"] in SETTLEMENT_STATES]
         for tid in terminal[:max(0, len(terminal) - self._MAX_TERMINAL)]:
             self._tasks.pop(tid, None)
 
     @staticmethod
     def to_task(rec: dict, include_artifacts: bool = True) -> dict:
         """Render a stored record as an A2A v1.0 Task."""
+        artifacts = rec.get("settled_artifacts", ()) if include_artifacts else ()
         task = build_task(rec["task_id"], rec["context_id"], rec["state"], rec.get("reply", ""),
-                          created_at=rec.get("created_iso", ""))
+                          created_at=rec.get("created_iso", ""), artifacts=artifacts)
         if not include_artifacts:
             task.pop("artifacts", None)
         return task
