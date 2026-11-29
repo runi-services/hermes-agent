@@ -1780,6 +1780,9 @@ _strip_media_directives = _strip_media_tag_directives
 class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
+    # Final sends identify the inbound message they answer, independently of the reply anchor.
+    wants_final_attribution: bool = False
+
     # ``format_message`` renders ``` fences as real code blocks (tool-progress then sends a bare
     # fenced terminal command; plain-text platforms get the preview).
     supports_code_blocks: bool = False
@@ -3447,6 +3450,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             ttl = 0
         return response.text, int(ttl or 0)
 
+    def _final_send_metadata(self, event: MessageEvent, metadata: dict[str, Any]) -> dict[str, Any]:
+        if self.wants_final_attribution is not True:
+            return metadata
+        return {**metadata, "final_for_message_id": event.ledger_message_id or event.message_id}
+
     async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None) -> None:
         """Call the handler and send its reply inline, with retry, threading and
         ephemeral deletion — no session lifecycle (active-session bypass paths)."""
@@ -3460,7 +3468,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                         len(text), event.source.chat_id)
         result = await self._send_with_retry(
             chat_id=event.source.chat_id, content=text, reply_to=_reply_anchor_for_event(event),
-            metadata=_mark_notify_metadata(thread_meta))
+            metadata=self._final_send_metadata(event, _mark_notify_metadata(thread_meta)))
         if eph_ttl > 0 and result.success and result.message_id:
             self._schedule_ephemeral_delete(event.source.chat_id, result.message_id, eph_ttl)
 
@@ -4164,7 +4172,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             if obligation_id is not None:
                 await self._release_turn_marker(event)  # the ledger now owns the crash recovery
             result = await delivery_adapter._send_with_retry(
-                chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
+                chat_id=event.source.chat_id, content=text_content, reply_to=reply_to,
+                metadata=delivery_adapter._final_send_metadata(event, metadata))
             stop_reply_clock(delivery_adapter, event.source.chat_id, result)
             return result
         return await ledger_bracket(self, event, session_key, text_content, _send,
@@ -4224,6 +4233,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Send image URLs, MEDIA files and bare local files (human-paced) on the CURRENT transport,
         like the final text: a reconnect can retire this adapter mid-turn. Results feed ``record_delivery``."""
         live = self._final_delivery_adapter(event.source)
+        # Attachment adapters may fall back to a notify-marked plain-text send.
+        metadata = live._final_send_metadata(event, metadata)
         human_delay = live._get_human_delay()
         images, media_files, local_files = extracted.images, extracted.media_files, extracted.local_files
         if images:
