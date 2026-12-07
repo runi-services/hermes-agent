@@ -47,7 +47,9 @@ def test_real_binaries_execute_leading_dash_program_payload(
     tmp_path, tool, args, stdin, needs_tty
 ):
     """A PATH marker proves these binaries do not reparse '-program' as an option."""
-    if shutil.which(tool) is None or (needs_tty and shutil.which("script") is None):
+    # Ubuntu 26.04 defaults to uutils sort; this row probes GNU option parsing.
+    executable = (shutil.which("gnusort") if tool == "sort" else None) or tool
+    if shutil.which(executable) is None or (needs_tty and shutil.which("script") is None):
         pytest.skip(f"{tool} or script is not installed")
 
     marker = tmp_path / "executed"
@@ -68,7 +70,7 @@ def test_real_binaries_execute_leading_dash_program_payload(
         "MARKER": str(marker),
         "TERM": "xterm",
     }
-    argv = [tool, *resolved_args]
+    argv = [executable, *resolved_args]
     if needs_tty:
         argv = ["script", "-qec", shlex.join(argv), "/dev/null"]
 
