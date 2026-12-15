@@ -68,6 +68,10 @@ cd "$REPO_ROOT"
 # relative directory name.
 SANDBOX_DIR_NAME=".hermes-sandbox-e2e-$ROUTE"
 export HERMES_DEV_SANDBOX_DIR="$SANDBOX_DIR_NAME"
+# npm and node-gyp use normal public TLS for the registry and matching Node
+# headers through slirp. Keep the curl fixture and all other proxy settings
+# intact: generic NODE_EXTRA_CA_CERTS and NO_PROXY remain unchanged.
+export HERMES_DEV_SANDBOX_NPM_NOPROXY='registry.npmjs.org,nodejs.org'
 
 SANDBOX_ROOT="$REPO_ROOT/$SANDBOX_DIR_NAME"
 INSTALL_DIR="/home/hermes/.hermes/hermes-agent"   # user-level layout (sandbox default)
