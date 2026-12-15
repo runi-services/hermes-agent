@@ -39,6 +39,32 @@ class StagedUpdate:
 PluginInput = Members | Candidates | Selection | StagedUpdate
 
 
+def publication_root(target: Path, home: Path) -> Path:
+    """The plugins directory owning a publication and its recovery journal's metadata."""
+    from pm.filesystem import is_junction
+
+    error = "plugin publication paths escape their home"
+    if not target.resolve().is_relative_to(home.resolve()) or target.is_symlink() or ".." in target.parts:
+        raise ValueError(error)
+    if target.parent.name == "plugins":
+        return target.parent
+
+    # Discovery descends exactly one level into a manifest-less category. Never
+    # follow an alias into another category or profile, even within the home.
+    root = target.parent.parent
+    if root.name != "plugins" or not root.is_relative_to(home):
+        raise ValueError(error)
+    relative = root.parent.relative_to(home).parts
+    if relative and (len(relative) != 2 or relative[0] != "profiles"):
+        raise ValueError(error)
+    paths = (target, *target.parents[:len(relative) + 2], root / ".install-metadata.json")
+    if any(path.is_symlink() or is_junction(path) for path in paths):
+        raise ValueError(error)
+    if any((target.parent / name).exists() for name in ("plugin.yaml", "plugin.yml", "plugin.json")):
+        raise ValueError(error)
+    return root
+
+
 def encode(plugins: PluginInput | None) -> dict | None:
     """JSON form for the worker request; paths become absolute strings."""
     if plugins is None:

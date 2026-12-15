@@ -65,12 +65,12 @@ def install_lock_paths(state: Path) -> tuple[Path, Path]:
 
 def _recover_plugin_publication(project: Path, row: dict, journal: Path) -> None:
     from hermes_cli.fs_utils import rmtree_force
+    from pm.plugin_inputs import publication_root
 
     target, backup, metadata = (Path(row[key]) for key in ("target", "backup", "metadata"))
-    home = dependency_home_root().resolve()
-    if (not target.resolve().is_relative_to(home) or target.parent.name != "plugins"
-            or backup.parent != target.parent or not backup.name.startswith(".previous-")
-            or metadata != target.parent / ".install-metadata.json"):
+    root = publication_root(target, dependency_home_root())
+    if (backup.parent != target.parent or not backup.name.startswith(".previous-")
+            or metadata != root / ".install-metadata.json"):
         raise ValueError("plugin publication paths escape their home")
     committed = row.get("committed") or _digest(runtime_facts_path(project)) != row["facts_before"]
     if committed:

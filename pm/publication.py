@@ -17,6 +17,7 @@ from pathlib import Path
 
 from pm.environments import dependency_home_root, install_state_dir, runtime_facts_path
 from pm.filesystem import durable_write_bytes, file_digest, inherit_parent_acl, read_bytes_or_none
+from pm.plugin_inputs import publication_root
 from pm.workspace import enabled_plugin_dirs, select_workspace_members
 
 
@@ -236,6 +237,22 @@ def _warn_acl_not_inherited(target: Path) -> None:
     receipt.record_warning(message)
 
 
+def _override_name(root: Path, key: str, configs: dict) -> str:
+    """A nested override keeps the bundled tree's manifest name, not necessarily its leaf."""
+    from hermes_cli.plugin_identity import bundled_plugins_dir, is_skipped_plugin_dir
+    from pm.plugin_declarations import native_manifest_file, read_native_manifest
+
+    if root.parent / "config.yaml" not in configs or any(is_skipped_plugin_dir(part) for part in key.split("/")):
+        raise ValueError("Invalid plugin override location")
+    manifest = native_manifest_file(bundled_plugins_dir() / key)
+    if manifest is None or not (name := read_native_manifest(manifest).get("name")):
+        raise ValueError("Missing bundled plugin identity")
+    target = root / key
+    if target.exists() and validate_manifest(target).get("name") != name:
+        raise ValueError("Installed plugin does not match the bundled identity")
+    return name
+
+
 class StagedPlugin:
     def __init__(self, plugin: dict):
         from pm.plugins_state import is_active_model_provider_dir
@@ -245,22 +262,22 @@ class StagedPlugin:
         self.configs = selection_snapshot()
         self.target = Path(plugin["target"]).absolute()
         self.staged = Path(plugin["staged"]).resolve()
-        if (not self.target.resolve().is_relative_to(dependency_home_root().resolve())
-                or self.target.parent.name != "plugins" or self.target.is_symlink()
-                or self.staged == self.target.resolve() or self.staged.is_relative_to(self.target.resolve())
-                or self.target.resolve().is_relative_to(self.staged)):
+        root = publication_root(self.target, dependency_home_root())
+        self.key = self.target.relative_to(root).as_posix()
+        if self.staged.is_relative_to(self.target.resolve()) or self.target.resolve().is_relative_to(self.staged):
             raise ValueError("plugin publication paths escape or overlap their home")
         manifest = validate_manifest(self.staged)
-        if manifest.get("name", self.target.name) != self.target.name:
+        name = self.target.name if root == self.target.parent else _override_name(root, self.key, self.configs)
+        if manifest.get("name", self.target.name) != name:
             raise ValueError("The updated plugin changed its installed name; reinstall it explicitly.")
         self.staged_digest = tree_digest(self.staged)
-        self.metadata = self.target.parent / ".install-metadata.json"
+        self.metadata = root / ".install-metadata.json"
         previous = read_bytes_or_none(self.metadata)
         current = _metadata_records(previous)
-        self.old_record = plugin["old_metadata"].get(self.target.name)
-        if current.get(self.target.name) != self.old_record:
+        self.old_record = plugin["old_metadata"].get(self.key)
+        if current.get(self.key) != self.old_record:
             raise ValueError("Plugin install metadata changed while preparing the update; retry.")
-        self.new_record = plugin["new_metadata"].get(self.target.name)
+        self.new_record = plugin["new_metadata"].get(self.key)
         if self.new_record is None:
             raise ValueError("Plugin publication omitted its install metadata record.")
         self.target_digest = tree_digest(self.target) if self.target.exists() else None
@@ -287,18 +304,23 @@ class StagedPlugin:
             raise SelectionChanged("Plugin enablement changed while preparing the update; retry.")
         if tree_digest(self.staged) != self.staged_digest:
             raise ValueError("Staged plugin files changed while preparing the update; retry.")
+        if publication_root(self.target, dependency_home_root()) != self.metadata.parent:
+            raise ValueError("plugin publication paths changed")
         lock = self.metadata.with_name(f"{self.metadata.name}.lock")
         with _file_lock(lock, _METADATA_LOCK_HOLDER, 10.0,
                         "Timed out waiting for the plugin install metadata lock"):
             previous = read_bytes_or_none(self.metadata)
             metadata = _metadata_records(previous)
-            if metadata.get(self.target.name) != self.old_record:
+            if metadata.get(self.key) != self.old_record:
                 raise ValueError("Plugin install metadata changed while preparing the update; retry.")
-            metadata[self.target.name] = self.new_record
+            metadata[self.key] = self.new_record
             proposed = (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()
             current = tree_digest(self.target) if self.target.exists() else None
             if current != self.target_digest:
                 raise ValueError("Plugin files changed while preparing the update; retry.")
+            if self.target.parent != self.metadata.parent:
+                self.target.parent.mkdir(exist_ok=True)
+                publication_root(self.target, dependency_home_root())  # recheck after waiting for the lock
             backup = self.target.parent / f".previous-{uuid.uuid4().hex}"
             row = {
                 "kind": "plugin", "target": str(self.target), "backup": str(backup), "metadata": str(self.metadata),
