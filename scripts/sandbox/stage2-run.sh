@@ -51,6 +51,9 @@ node_env=()
 if [ -n "${DEV_SANDBOX_NODE_DIR:-}" ]; then
   node_env+=(--setenv npm_config_nodedir "$DEV_SANDBOX_NODE_DIR")
 fi
+if [ -n "${DEV_SANDBOX_NPM_NOPROXY:-}" ]; then
+  node_env+=(--setenv npm_config_noproxy "$DEV_SANDBOX_NPM_NOPROXY")
+fi
 electron_env=()
 if [ -n "${DEV_SANDBOX_ELECTRON_LD_LIBRARY_PATH:-}" ]; then
   electron_env+=(
