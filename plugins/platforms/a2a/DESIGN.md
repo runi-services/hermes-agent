@@ -47,6 +47,14 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
 - JSON-RPC methods: `message/send`, `message/stream` (SSE), `tasks/get`,
   `tasks/list`, `tasks/cancel`, `tasks/subscribe`,
   `tasks/pushNotificationConfig/create` (legacy `set` names accepted).
+- Inline v1 `raw` and legacy `file.bytes` parts are decoded only on admission.
+  Files use exclusive names in the receiving profile's prunable document cache,
+  not a permanent archive. Local events carry paths, names and media types;
+  forwarded owners get their own cache paths in the framed text. A forwarded
+  retry reuses the original bytes or fails closed. Do not delete on an ambiguous
+  owner timeout: the owner may still be processing that input. URL parts remain
+  descriptors. The 1 MiB HTTP limit includes JSON and base64 overhead; at most
+  16 files are accepted. Malformed batches are rejected, not silently stripped.
 - **Live-session injection (the #11025 insight):** inbound tasks route through
   the normal `MessageEvent` → `handle_message` path keyed by the A2A
   `contextId`, so the agent that answers is the same one serving the user —
