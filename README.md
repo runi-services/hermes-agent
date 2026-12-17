@@ -3,6 +3,15 @@
 </p>
 
 # Hermes Agent ☤
+
+## Mac release policy for this fork
+
+The Mac install tracks **[`runi-services/hermes-agent:release/mac`](https://github.com/runi-services/hermes-agent/tree/release/mac)**. Its baseline is upstream `v1.0.4` (`3158e077`), with `fccae2d0` carrying the A2A inline-file receiver. The generic upstream update instructions below do not apply to this install.
+
+1. Start each upgrade from `release/mac`. Verify the official upstream tag and merge it **into** a candidate branch from that tip. Do not replace this branch with a tag, reset to upstream, squash away ancestry, or point the install at `main`. Keep direct stable-channel and unattended source updates off.
+2. Keep the receiver and `tests/plugins/test_a2a_filepart_inbox.py` together. Run `just test tests/plugins/test_a2a_filepart_inbox.py` on the candidate. Require green CI and a merge commit into `release/mac` that retains the previous tip and incoming tag. Stop on conflicts or missing byte coverage.
+3. At an approved idle window, fast-forward the clean local `release/mac` only to the verified fork commit. Preserve the prior commit for rollback. Confirm the running gateway reports that exact SHA after restart. Send a fresh binary over A2A and compare the sender’s SHA-256 with the file reopened by the receiver. A description or task receipt does not count.
+
 <p align="center">
   <a href="https://hermes-agent.nousresearch.com/">Hermes Agent</a> | <a href="https://hermes-agent.nousresearch.com/">Hermes Desktop</a>
 </p>
