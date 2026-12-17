@@ -154,6 +154,19 @@ def test_related_pr_passes_and_an_unresolvable_head_fails_closed(repo, step):
         assert failed.returncode == 1, failed.stdout
         assert step.artifact("history-check")[0]["results"][0]["title"] == "PR head unavailable"
 
+def test_contributor_check_uses_release_base_but_still_rejects_new_unmapped_authors(repo, step):
+    base = commit(repo, {"old": "history"}, ("Old", "old@example.net"))
+    commit(repo, {"feature": "mapped"})
+    check = "check_contributor_emails.py"
+    assert step.run(repo, check).returncode == 1
+    assert step.run(repo, check, _HERMES_PR_BASE_SHA=base).returncode == 0
+    assert step.run(repo, check, _HERMES_PR_BASE_SHA="a" * 40).returncode != 0
+    commit(repo, {"feature": "unmapped"}, ("New", "new@example.net"))
+    failed = step.run(repo, check, _HERMES_PR_BASE_SHA=base)
+    assert failed.returncode == 1
+    assert "new@example.net" in failed.stdout and "old@example.net" not in failed.stdout
+
+
 def test_only_unmapped_human_emails_fail_the_contributor_check(repo, step):
     commit(repo, {"contributors/emails/mapped@x.org": "alice\n",
                   "scripts/releases/authors_legacy.py": 'AUTHOR_MAP = {"legacy@y.org": "bob"}\n'})
