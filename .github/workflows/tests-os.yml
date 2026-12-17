@@ -98,7 +98,7 @@ jobs:
           - name: macOS-only tests
             runner: macos-latest
             marker: macos
-            workers: '16'
+            workers: '4'
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
           # ~2 min ahead of the slowest required jobs, for half the price per minute.
           # Not more workers than cores: these files spawn nested PowerShell trees, and
@@ -107,7 +107,7 @@ jobs:
           - name: Windows-only tests
             runner: windows-2025
             marker: windows
-            workers: '16'
+            workers: '4'
     steps:
       # macOS has no Blacksmith git mirror (Linux and Windows do), so a plain checkout
       # downloads the whole depth-1 tree from GitHub: 12-80 s, ~20 s typical. Seeding
@@ -429,7 +429,7 @@ jobs:
             -m "platforms and not integration" \
             -v --tb=short
         env:
-          HERMES_TEST_WORKERS: '16'
+          HERMES_TEST_WORKERS: '4'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
