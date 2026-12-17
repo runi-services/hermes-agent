@@ -28,7 +28,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.config import Platform
 from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
 
-from . import protocol, security
+from . import fileparts, protocol, security
 
 logger = logging.getLogger(__name__)
 
@@ -612,6 +612,7 @@ class A2AAdapter(BasePlatformAdapter):
         """Validate, register, and dispatch an inbound message (HTTP worker thread). Returns
         (terminal_task, None) when it ends immediately, else (None, pending) with the future to wait on."""
         agent = agent or self._agents[""]
+        inline = fileparts.has_inline(params)
         text = protocol.extract_text(params)
         forwarded = not agent.get("local", True)
         message_id = protocol.extract_message_id(params) if forwarded else ""
@@ -626,7 +627,7 @@ class A2AAdapter(BasePlatformAdapter):
         # dispatched into the same gateway session and read its history. Without named peers every
         # caller is one owner: nothing new is claimed, but a context a named peer already owns
         # (recorded while peer tokens were configured) stays theirs.
-        refusal = ("Empty task — nothing to do." if not text
+        refusal = ("Empty task — nothing to do." if not text and not inline
                    else _UNSAFE_CONTEXT_ID if not protocol.is_file_safe_context_id(context_id)
                    else self._claim_context(context_id, owner, record=bool(self._security_context.peer_tokens)))
         if refusal:
@@ -652,6 +653,25 @@ class A2AAdapter(BasePlatformAdapter):
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)", context_id, turn, max_turns)
             return self._end_task(rec, protocol.STATE_REJECTED, f"Anti-loop protection: context {context_id} exceeded "
                                   f"{max_turns} turns. Start a new context or increase A2A_MAX_PINGPONG_TURNS.")
+        media_urls, media_types = [], []
+        if inline:
+            try:
+                home = None
+                if forwarded:
+                    profile = str(agent.get("profile") or agent.get("slug") or "").strip()
+                    home = _profile_home(profile) if profile else None
+                    if not home or not os.path.isdir(home):
+                        raise fileparts.FilePartError("Profile inbox unavailable")
+                key = json.dumps([*self._scope_for_agent(agent), peer, owner, input_id]) if input_id else ""
+                text, media_urls, media_types = fileparts.materialize(
+                    params, home=home, forward_key=key, retry=retry)
+                if retry and not any(e.get("input_id") == input_id and e.get("text") == text
+                                     for e in protocol.load_conversation(context_id, limit=0)):
+                    raise fileparts.FilePartError("Original attachment admission unavailable")
+            except fileparts.FilePartError as exc:
+                if not retry:
+                    self._forget_forwarded_input(input_id)
+                return self._end_task(rec, protocol.STATE_REJECTED, str(exc), stored_reply=str(exc))
         framed = security.wrap_inbound(peer, text)
         security.audit("inbound", peer, task_id, text)
         if not retry:
@@ -667,13 +687,17 @@ class A2AAdapter(BasePlatformAdapter):
             finally:
                 self._pop_pending(task_id)
         if self._loop is None or self._message_handler is None:
+            fileparts.remove(media_urls)
             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
         fut = self._add_pending(task_id, context_id)
-        event = MessageEvent(text=framed, message_type=MessageType.TEXT, message_id=task_id,
+        event = MessageEvent(text=framed, message_type=MessageType.DOCUMENT if media_urls else MessageType.TEXT,
+                             media_urls=media_urls, media_types=media_types, message_id=task_id,
+                             media_filenames=[os.path.basename(p).split("-", 4)[-1] for p in media_urls],
                              source=self.build_source(chat_id=context_id, chat_name=f"a2a:{peer}", chat_type="dm", user_id=peer, user_name=peer))
         try:
             asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
         except Exception as e:
+            fileparts.remove(media_urls)
             msg = security.redact_outbound(f"Dispatch failed: {e}")
             try:
                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
