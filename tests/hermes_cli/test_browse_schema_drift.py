@@ -541,12 +541,20 @@ class SlowConnection:
     and chains to that handler when it does."""
     def __init__(self, conn):
         self._conn = conn
+        # Slow the transaction independently of the budget handler. On macOS
+        # the durability PRAGMAs can parse the entire schema before BEGIN.
+        self._in_ddl = False
+        self._conn.set_trace_callback(self._trace)
         self.set_progress_handler(None, 0)
+    def _trace(self, sql):
+        if sql.lstrip().upper().startswith("BEGIN"):
+            self._in_ddl = True
     def __getattr__(self, name):
         return getattr(self._conn, name)
     def set_progress_handler(self, handler, n):
         def slow():
-            time.sleep(0.01)
+            if self._in_ddl:
+                time.sleep(0.01)
             return handler() if handler is not None else 0
         return self._conn.set_progress_handler(slow, 5)
     def close(self):

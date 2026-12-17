@@ -44,13 +44,13 @@ jobs:
     # job 338-378 s vs 365-397 s) for ~6% fewer billed vCPU-minutes.
     # run_tests_parallel.py partitions from the checkout alone, so every slice agrees
     # on the split without a planning job.
-    name: Run tests (${{ matrix.slice }}/12)
+    name: Run tests (${{ matrix.slice }}/6)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        slice: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -116,7 +116,7 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/12
+          HERMES_TEST_SLICE: ${{ matrix.slice }}/6
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
           HERMES_TEST_WORKERS: 4

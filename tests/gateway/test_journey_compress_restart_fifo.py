@@ -76,6 +76,9 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
     user.mkdir()
+    # Pin the test system prompt: a longer default can compress one turn early,
+    # putting PRESSURE_1 in the protected recent tail rather than the middle.
+    (home / 'SOUL.md').write_text('You are a test assistant. Answer briefly.')
     peer = ThreadingHTTPServer(('127.0.0.1', 0), CompactingModel)
     peer.requests = []
     peer.blocked, peer.release = threading.Event(), threading.Event()

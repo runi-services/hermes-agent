@@ -363,7 +363,7 @@ def test_document_cache_is_flat_prunable_and_sandbox_translatable(
     import time
     from gateway.platforms.base import cleanup_document_cache, get_document_cache_dir
     from plugins.platforms.a2a import fileparts
-    from tools.credential_files import to_agent_visible_cache_path
+    from terminal_backends.credential_files import to_agent_visible_cache_path
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     _, paths, _ = fileparts.materialize({"parts": [{"raw": "aGVsbG8="}]})
