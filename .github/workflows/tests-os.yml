@@ -96,7 +96,7 @@ jobs:
           # processes and sockets); 16 cut the test step 162 -> 139 s (median of 7 runs
           # each), and 20 was no faster (3 runs).
           - name: macOS-only tests
-            runner: blacksmith-12vcpu-macos-latest
+            runner: macos-latest
             marker: macos
             workers: '16'
           # 16 vCPU (16 workers, as on 32): the job takes ~4 min instead of ~3.2, still
@@ -105,7 +105,7 @@ jobs:
           # CPU-count parallelism already starves cold child startup before the
           # fixture's idle deadline.
           - name: Windows-only tests
-            runner: blacksmith-16vcpu-windows-2025
+            runner: windows-2025
             marker: windows
             workers: '16'
     steps:
@@ -364,7 +364,7 @@ jobs:
     # push, dispatch, and release runs still execute it.
     name: Windows-only tests (arm64)
     if: inputs.windows_arm64
-    runs-on: windows-latest-16-core-arm
+    runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
       - name: Checkout code
@@ -474,7 +474,7 @@ jobs:
     # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
     # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
     # measured as fast as 32 (job 3.4 vs 3.45 min).
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: windows-2025
     timeout-minutes: 25
     steps:
       - name: Checkout code
