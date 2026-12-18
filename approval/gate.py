@@ -17,6 +17,7 @@ import importlib
 import logging
 import os
 import threading
+import time
 from typing import Any, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
@@ -265,6 +266,33 @@ def list_gateway_approval_authority(session_key: str) -> list[dict]:
     """Per unresolved approval: its ``request_id`` and who may answer it (requester, approvers)."""
     with _lock:
         return [{"request_id": e.data.get("request_id"), **e.authority} for e in _gateway_queues.get(session_key, [])]
+
+
+def operator_review_digest(session_key: str, request_id: str, actor: str) -> str | None:
+    """Local only: bind an operator's reviewed script to the actual pending operation.
+
+    Never publish the digest or use the redacted display command for comparison.
+    A named approver is required even for denial; neither requester nor wildcard suffices.
+    """
+    with _lock:
+        entry = _entry_for_request(session_key, request_id)
+        if entry is None or entry.data.get("pattern_key") != "execute_code":
+            return None
+        ids = entry.authority.get("approvers")
+        if (entry.authority.get("approvers_only") is not True or not isinstance(ids, list)
+                or "*" in ids or not actor or actor not in ids or actor == entry.authority.get("requester_id")):
+            return None
+        return entry.identity
+
+
+def settle_operator_review(session_key, request_id, actor, digest, choice, expires, deadline) -> bool:
+    """Recheck the pending identity and deadlines under the native settlement lock."""
+    with _lock:
+        if (choice not in ("once", "deny") or not digest
+                or operator_review_digest(session_key, request_id, actor) != digest
+                or not (time.time() < expires and time.monotonic() < deadline)):
+            return False
+        return resolve_gateway_approval(session_key, choice, request_id=request_id) == 1
 
 
 def register_gateway_settle(session_key: str, request_id: str, settle) -> bool:

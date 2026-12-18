@@ -75,6 +75,32 @@ via `tasks/get`.
   prompt-injection filters and framed as untrusted peer input; remote peers
   cannot invoke operator slash commands.
 - Outbound text is scrubbed of credential-shaped strings.
+- A blocking gateway approval reports `INPUT_REQUIRED` on its original task.
+  Look for the operation, risk, request ID and UTC expiry in `status.message`.
+  Immediate-return callers need a callback, subscription or `GetTask`. No
+  response means no permission. The ordinary final answer follows separately.
+
+  **Optional operator relay (disabled by default, local execute_code only).**
+  Peer or governor credentials never authorize a decision. An administrator
+  must separately pin a human operator in the platform's `extra.approval_operator`
+  (`id` and `public_key`, the 32-byte Ed25519 public key as lowercase hex).
+  The same ID must be explicitly listed in `approvals.approvers` with no
+  wildcard and `approvals.approvers_only: true`. Use a dedicated key per seat;
+  never give a peer, agent or gateway the signing key. Designating an operator
+  is a security policy change, not a normal adapter upgrade.
+
+  An attended client can use `operator_answer.signed_message(sign, operator_id,
+  peer_name, task_id, context_id, text, reviewed_code=code)` with an external
+  Ed25519 signing callback. Use the original named caller and receiver-issued IDs.
+  `text` is exactly `/approve <request-id>` or `/deny <request-id>`. To approve,
+  review the complete script independently on the trusted operator surface and
+  pass that exact string. A summary, a digest from a peer or a redacted preview
+  is insufficient. If unavailable, deny (no code needed). Relay the returned
+  Message unchanged as `params.message` of v1 `SendMessage` or `SendStreamingMessage`
+  on the original authenticated route. The signature binds the decision to the
+  request and, for approval, the script that would actually execute. Only one
+  response can settle it. This is not a general slash-command dispatcher.
+  A recorded decision does not imply successful execution; read the original task.
 - **Peer Agent Card signatures** (A2A v1.0 §8.4). A peer's card — its endpoints
   and skills — is attacker-controlled until its signature is checked against a
   key you trust. Configure `A2A_TRUSTED_SIGNERS` (a JWKS) and a card whose
