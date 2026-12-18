@@ -3,11 +3,9 @@
 A peer bearer is never operator authority. No signing key, script or reusable
 operator credential belongs in a peer message, callback or task record.
 """
-from dataclasses import dataclass
 import json
 import logging
 import re
-import time
 
 from . import protocol
 
@@ -26,26 +24,13 @@ def configured(value):
     return actor, Ed25519PublicKey.from_public_bytes(bytes.fromhex(key))
 
 
-@dataclass(frozen=True)
-class Review:
-    session: str
-    digest: str
-    expires: float
-    deadline: float
-
-
-def review(adapter, peer, session, request, expires):
-    if not session or not adapter._approval_operator or not peer or peer.startswith("ip:"):
+def review(adapter, peer, bind_review):
+    if not bind_review or not adapter._approval_operator or not peer or peer.startswith("ip:"):
         return None
-    from approval.gate import operator_review_digest
-
     actor, _ = adapter._approval_operator
     if peer == actor or adapter._security_context.owner_key(peer) != peer:
         return None
-    digest = operator_review_digest(session, request, actor)
-    if digest:
-        return Review(session, digest, expires, time.monotonic() + (expires - time.time()))
-    return None
+    return bind_review(actor)
 
 
 def is_answer(params):
@@ -103,7 +88,6 @@ def answer(adapter, params, peer, agent):
     if not peer or scope[-1] != peer:
         return None
     from cryptography.exceptions import InvalidSignature
-    from approval.gate import settle_operator_review
 
     with adapter._pending_lock:
         entry = adapter._pending.get(task)
@@ -113,16 +97,15 @@ def answer(adapter, params, peer, agent):
         target = reply.reviews.get(request)
         if not target:
             return None
-        digest = target.digest if action == "approve" else ""
+        script_digest, decide = target
+        digest = script_digest if action == "approve" else ""
         try:
             key.verify(bytes.fromhex(signature), signing_bytes(actor, peer, task, ctx, text, digest))
         except InvalidSignature:
             return None
 
         def settle():
-            choice = "once" if action == "approve" else "deny"
-            return settle_operator_review(target.session, request, actor, target.digest, choice,
-                                          target.expires, target.deadline)
+            return decide("once" if action == "approve" else "deny")
 
         remaining = "\n".join(v for k, v in reply.prompts.items() if k != request)
         state = protocol.STATE_INPUT_REQUIRED if remaining else protocol.STATE_WORKING

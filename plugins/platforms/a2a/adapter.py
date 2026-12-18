@@ -791,8 +791,8 @@ class A2AAdapter(BasePlatformAdapter):
             except Exception:
                 return on_timeout
 
-    def publish_task_approval(self, source, task_id, request, expires, text, observe, *, session_key=None):
-        approval_notice.publish(self, source, task_id, request, expires, text, observe, session_key)
+    def publish_task_approval(self, source, task_id, request, expires, text, observe, *, bind_review=None):
+        approval_notice.publish(self, source, task_id, request, expires, text, observe, bind_review)
 
     def start_approval_push(self, reply, task_id, context_id):
         _daemon_thread(lambda: approval_notice.push(self, reply, task_id, context_id), "a2a-approval-push")

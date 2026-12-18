@@ -76,14 +76,28 @@ def _notice(data, expires):
         "review the exact action in an attended Hermes session. No answer means no permission.")
 
 
+def _operator_review(session_key, request, expires, deadline, actor):
+    """Keep access to the native queue in core. Bind one request, identity and deadline."""
+    from approval.gate import operator_review_digest, settle_operator_review
+
+    digest = operator_review_digest(session_key, request, actor)
+    if not digest:
+        return None
+    settle = partial(settle_operator_review, session_key, request, actor, digest,
+                     expires=expires, deadline=deadline)
+    return digest, settle
+
+
 def publish_task_approval(adapter, ctx, data):
-    """Transport only a safe summary and a request-scoped settlement observer."""
+    """Give the adapter a safe summary and callbacks scoped to this one request."""
     from approval.gate import observe_gateway_settle
 
     request = data.get("request_id", "")
     if not ctx.inbound_message_id or not re.fullmatch(r"[a-f0-9]{32}", request):
         raise RuntimeError("Missing task approval binding")
-    expires = time.time() + max(data["timeout_s"], 0)
+    timeout = max(data["timeout_s"], 0)
+    expires = time.time() + timeout
+    review = partial(_operator_review, ctx.session_key, request, expires, time.monotonic() + timeout)
     adapter.publish_task_approval(ctx.source, ctx.inbound_message_id, request, expires,
                                   _notice(data, expires), partial(observe_gateway_settle, ctx.session_key, request),
-                                  session_key=ctx.session_key)
+                                  bind_review=review)

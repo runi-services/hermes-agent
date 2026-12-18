@@ -61,8 +61,8 @@ def push(adapter, reply, task_id, context_id):
                 logger.warning("A2A approval push failed for %s; use GetTask", task_id)
 
 
-def publish(adapter, source, task_id, request, expires, text, observe, session_key):
-    review = operator_answer.review(adapter, source.user_id, session_key, request, expires)
+def publish(adapter, source, task_id, request, expires, text, observe, bind_review):
+    review = operator_answer.review(adapter, source.user_id, bind_review)
     if review:
         text += (f" The human operator can sign /approve {request} after reviewing the exact script,"
                  f" or /deny {request}, on this task. Unsigned answers are refused.")
