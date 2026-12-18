@@ -69,6 +69,20 @@ def main(argv: list[str] | None = None) -> int:
         print(" ".join(outside))
         return 1
 
+    # Every runner first checks the entire merge diff, including runners
+    # whose share is empty. Direct invocations still return the full list.
+    if "CATALOG_JOB_INDEX" in os.environ or "CATALOG_JOB_TOTAL" in os.environ:
+        try:
+            index = int(os.environ["CATALOG_JOB_INDEX"])
+            total = int(os.environ["CATALOG_JOB_TOTAL"])
+        except (KeyError, ValueError):
+            print("::error::invalid catalog partition settings")
+            return 1
+        if not 0 <= index < total <= 256:
+            print("::error::catalog partition out of range")
+            return 1
+        changed = sorted(changed)[index::total]
+
     listed = "\n".join(changed)
     print("Changed catalog entries:")
     print(listed or "<none>", flush=True)
