@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   structural:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -44,8 +44,12 @@ jobs:
           python3 scripts/validate_plugin_catalog.py plugin-catalog/
 
   pinned-source-validate:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4]
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
@@ -61,6 +65,9 @@ jobs:
 
       - name: Find changed catalog entries
         id: changed
+        env:
+          CATALOG_JOB_INDEX: ${{ strategy.job-index }}
+          CATALOG_JOB_TOTAL: ${{ strategy.job-total }}
         run: python3 -I "$GITHUB_WORKSPACE/scripts/ci/catalog_changed_entries.py"
 
       - name: Prepare Hermes from the PR's own checkout

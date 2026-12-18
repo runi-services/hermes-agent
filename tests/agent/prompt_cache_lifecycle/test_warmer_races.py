@@ -246,23 +246,29 @@ def test_a_reset_never_lands_between_the_epoch_check_and_the_add(tmp_path):
         paused, resume, reached, inside = (threading.Event() for _ in range(4))
         order: list[str] = []
 
+        # Observe only the contested frames, not every line of the real SDK send.
+        add_code = pcw.PromptCacheWarmer._add_to_session_totals.__code__
+        lock_code = pcw.session_totals_lock.__code__
+        reset_code = AIAgent.reset_session_state.__code__
+
         def worker_trace(frame, event, arg):  # a scheduler pause only: no return value or branch is patched
-            if frame.f_code is pcw.PromptCacheWarmer._add_to_session_totals.__code__:
+            if frame.f_code is add_code:
                 if event == "call":
                     paused.set()
                     assert resume.wait(10)
                 elif event == "return":
                     order.append("add")
-            return worker_trace
+                return worker_trace
+            return None
 
         def reset_trace(frame, event, arg):
-            if frame.f_code is pcw.session_totals_lock.__code__ and event == "return":
+            if frame.f_code is lock_code and event == "return":
                 reached.set()  # the reset holds the lock object and is entering it
-            elif frame.f_code is AIAgent.reset_session_state.__code__ and event == "line" and reached.is_set():
+            elif frame.f_code is reset_code and event == "line" and reached.is_set():
                 if not inside.is_set():  # the first statement past the ``with``: the lock was acquired
                     order.append("reset")
                     inside.set()
-            return reset_trace
+            return reset_trace if frame.f_code in (lock_code, reset_code) else None
 
         def traced(target, trace, *args):
             sys.settrace(trace)
