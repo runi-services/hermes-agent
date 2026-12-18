@@ -886,6 +886,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         from gateway.run_turn_runner_approval_text import approval_text_prompt
         ctx = self._ctx
         adapter = ctx._status_adapter
+        # A task surface reports a blocking request, not an operator slash command.
+        if getattr(type(adapter), "publish_task_approval", None) is not None:
+            from gateway.run_turn_runner_approval_transport import publish_task_approval
+            publish_task_approval(adapter, ctx, approval_data)
+            return
         # Slack's assistant_threads_setStatus disables the compose box, so the user can't type
         # /approve while "is thinking..." shows. Pausing stops _keep_typing re-setting it; resumed
         # in approve/deny.

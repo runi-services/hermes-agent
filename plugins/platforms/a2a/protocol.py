@@ -5,6 +5,8 @@ Stdlib only. ``extract_text`` stays tolerant of v0.3 peers."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -313,6 +315,7 @@ class TaskStore:
     def __init__(self) -> None:
         self._tasks: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._watchers: dict[str, list[Future]] = {}
+        self._approval_push: ContextVar = ContextVar("a2a_approval_push", default=None)
         self._lock = threading.Lock()
 
     @staticmethod
@@ -375,9 +378,22 @@ class TaskStore:
                 rec["push_url"] = rec["push_config_id"] = ""
             return rec is not None
 
+    @contextmanager
+    def approval_push(self, task_id: str, text: str):
+        """Reuse the configured push transport without consuming the final destination."""
+        token = self._approval_push.set((task_id, text))
+        try:
+            yield
+        finally:
+            self._approval_push.reset(token)
+
     def pop_push_url(self, task_id: str) -> str:
         with self._lock:
             rec = self._tasks.get(task_id)
+            if (notice := self._approval_push.get()) is not None:
+                if rec and rec["state"] == STATE_INPUT_REQUIRED and notice == (task_id, rec["reply"]):
+                    return rec["push_url"]
+                return ""
             if rec:
                 url, rec["push_url"] = rec["push_url"], ""
             return url if rec else ""
@@ -385,6 +401,20 @@ class TaskStore:
     def get(self, task_id: str, agent_slug: str = "", tenant: str = "", owner: str = "") -> Optional[dict]:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
+
+    def approval_status(self, task_id: str, context_id: str, peer: str, state: str, text: str) -> bool:
+        """Update a live task without completing it or consuming its final callback."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if (not rec or rec["context_id"] != context_id or rec["peer"] != peer
+                    or rec["state"] not in (STATE_WORKING, STATE_INPUT_REQUIRED)):
+                return False
+            rec.update(state=state, reply=text)
+            watchers = self._watchers.pop(task_id, []) if state == STATE_INPUT_REQUIRED else []
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result((state, text))
+        return True
 
     def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
         """Transition a task to a terminal state. Idempotent."""
@@ -406,7 +436,7 @@ class TaskStore:
             if not (rec := self._scoped(task_id, agent_slug, tenant, owner)):
                 return None
             fut: Future = Future()
-            if rec["state"] in TERMINAL_STATES:
+            if rec["state"] in TERMINAL_STATES or rec["state"] == STATE_INPUT_REQUIRED:
                 fut.set_result((rec["state"], rec.get("reply", "")))
             else:
                 self._watchers.setdefault(task_id, []).append(fut)

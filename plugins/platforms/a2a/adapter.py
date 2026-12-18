@@ -28,7 +28,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.config import Platform
 from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
 
-from . import fileparts, protocol, security
+from . import approval_notice, fileparts, protocol, security
 
 logger = logging.getLogger(__name__)
 
@@ -515,7 +515,7 @@ class A2AAdapter(BasePlatformAdapter):
         return protocol.skills_from_toolsets(configured or [])
 
     def _add_pending(self, task_id: str, context_id: str) -> Future:
-        fut: Future = Future()
+        fut = approval_notice.Reply()
         with self._pending_lock:
             self._active_tasks.add(task_id)
             self._pending[task_id] = (context_id, fut)
@@ -689,6 +689,7 @@ class A2AAdapter(BasePlatformAdapter):
         if self._loop is None or self._message_handler is None:
             fileparts.remove(media_urls)
             return self._end_task(rec, protocol.STATE_FAILED, "Agent gateway not ready to accept A2A tasks.")
+        self.tasks.set_state(task_id, protocol.STATE_WORKING)
         fut = self._add_pending(task_id, context_id)
         event = MessageEvent(text=framed, message_type=MessageType.DOCUMENT if media_urls else MessageType.TEXT,
                              media_urls=media_urls, media_types=media_types, message_id=task_id,
@@ -703,7 +704,6 @@ class A2AAdapter(BasePlatformAdapter):
                 return self._end_task(rec, protocol.STATE_FAILED, msg, stored_reply=msg)
             finally:
                 self._pop_pending(task_id)
-        self.tasks.set_state(task_id, protocol.STATE_WORKING)
         return None, {"task_id": task_id, "context_id": context_id, "peer": peer, "future": fut, "created_iso": rec["created_iso"], "started": time.time()}
 
     def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str,
@@ -755,7 +755,9 @@ class A2AAdapter(BasePlatformAdapter):
             stripped = reply.lstrip()
             if state == protocol.STATE_COMPLETED and stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
                 state, reply = protocol.STATE_INPUT_REQUIRED, stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
-            self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
+            # Serialize an in-flight interim callback with the final callback.
+            with pending["future"].push_lock:
+                self._record_outcome(task_id, context_id, peer, state, reply, started=pending["started"])
             return state, reply
         finally:
             self._pop_pending(task_id)
@@ -778,8 +780,26 @@ class A2AAdapter(BasePlatformAdapter):
             except Exception:
                 return on_timeout
 
+    def publish_task_approval(self, source, task_id, request, expires, text, observe):
+        approval_notice.publish(self, source, task_id, request, expires, text, observe)
+
+    def start_approval_push(self, reply, task_id, context_id):
+        _daemon_thread(lambda: approval_notice.push(self, reply, task_id, context_id), "a2a-approval-push")
+
+    def _finish_after_approval(self, pending):
+        self._finalize_task(pending, *approval_notice.follow(self, pending, _reply_timeout()))
+
+    def _response(self, pending, keepalive=None):
+        state, text = self._await_reply(pending, keepalive=keepalive)
+        if state == protocol.STATE_INPUT_REQUIRED and pending["future"].wait_until:
+            # Close this observation, not the task. GetTask and subscriptions
+            # continue to observe it, including the later actual final.
+            _daemon_thread(lambda: self._finish_after_approval(pending), "a2a-approval-wait")
+            return state, text
+        return self._finalize_task(pending, state, text)
+
     def _await_reply(self, pending: dict, keepalive=None) -> tuple[str, str]:
-        return self._await_future(pending["future"], pending["started"] + _reply_timeout(), keepalive,
+        return self._await_future(pending["future"].first, pending["started"] + _reply_timeout(), keepalive,
                                   (protocol.STATE_FAILED, "[agent did not reply in time]"))
 
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
@@ -787,7 +807,7 @@ class A2AAdapter(BasePlatformAdapter):
         if task is None:
             if pending is None:
                 return _err(req_id, -32603, "failed to prepare task")
-            state, reply = self._finalize_task(pending, *self._await_reply(pending))
+            state, reply = self._response(pending)
             task = protocol.build_task(pending["task_id"], pending["context_id"], state, reply, created_at=pending["created_iso"])
         return _ok(req_id, protocol.send_message_response(task) if v1_response else task)
 
@@ -834,7 +854,7 @@ class A2AAdapter(BasePlatformAdapter):
             submitted = protocol.build_task(task_id, context_id, protocol.STATE_SUBMITTED, created_at=pending["created_iso"])
             self._sse_write(handler, protocol.sse_data(protocol.stream_task(submitted), req_id))
             self._sse_write(handler, protocol.sse_data(protocol.status_update(task_id, context_id, protocol.STATE_WORKING), req_id))
-            state, reply = self._finalize_task(pending, *self._await_reply(pending, keepalive=self._keepalive(handler)))
+            state, reply = self._response(pending, keepalive=self._keepalive(handler))
             pending = None
             self._emit_terminal(handler, task_id, context_id, state, reply, req_id=req_id)
         except (BrokenPipeError, ConnectionResetError):
