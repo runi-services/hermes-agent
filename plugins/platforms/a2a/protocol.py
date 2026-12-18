@@ -402,6 +402,18 @@ class TaskStore:
         with self._lock:
             return dict(rec) if (rec := self._scoped(task_id, agent_slug, tenant, owner)) else None
 
+    def answer_approval(self, task_id, context_id, peer, scope, settle, state, status):
+        """Serialize consent with cancellation. settle touches only the native approval queue."""
+        with self._lock:
+            rec = self._tasks.get(task_id)
+            if (not rec or rec["state"] != STATE_INPUT_REQUIRED or rec["context_id"] != context_id
+                    or rec["peer"] != peer or scope != (rec["agent_slug"], rec["tenant"], rec["owner"])):
+                return False
+            if not settle():
+                return False
+            rec.update(state=state, reply=status)
+            return True
+
     def approval_status(self, task_id: str, context_id: str, peer: str, state: str, text: str) -> bool:
         """Update a live task without completing it or consuming its final callback."""
         with self._lock:

@@ -28,7 +28,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.config import Platform
 from gateway.platforms._shared import coerce_port as _to_int, get_scoped_secret as _get_scoped_secret
 
-from . import approval_notice, fileparts, protocol, security
+from . import approval_notice, fileparts, operator_answer, protocol, security
 
 logger = logging.getLogger(__name__)
 
@@ -271,6 +271,16 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
         agent = route["agent"]
         # Messages read and write this profile's conversation logs; this thread carries no profile scope.
         scope = adapter._scope_ctx.copy()
+        # A signed response is control input, not a new turn, including on immediate-return adapters.
+        if handler_name in ("_rpc_message_send", "_rpc_message_stream") and operator_answer.is_answer(params):
+            result = scope.run(operator_answer.answer, adapter, params, identity, agent) if is_v1 else None
+            if not result:
+                return self._error(200, req_id, protocol.ERR_INVALID_PARAMS, "Operator response not accepted")
+            if handler_name == "_rpc_message_stream":
+                adapter._sse_headers(self)
+                adapter._sse_write(self, protocol.sse_data(protocol.stream_task(result), req_id))
+                return adapter._sse_write(self, protocol.sse_done())
+            return self._json(200, _ok(req_id, protocol.send_message_response(result)))
         if handler_name == "_rpc_message_send":
             self._json(200, scope.run(adapter._rpc_message_send, req_id, params, identity, agent=agent, v1_response=is_v1))
         elif handler_name == "_rpc_message_stream":
@@ -293,6 +303,7 @@ class A2AAdapter(BasePlatformAdapter):
         # in this fix's PR description: open PR #98937 is actively rewriting this field's None-vs-empty-list
         # semantics.)
         self._security_context = security.A2ASecurityContext.capture()
+        self._approval_operator = operator_answer.configured(extra.get("approval_operator"))
         _port_env = _get_scoped_secret("A2A_PORT")
         self.port = int(_port_env or extra.get("port", _DEFAULT_PORT))
         self.host = self._security_context.resolve_bind_host()
@@ -780,8 +791,8 @@ class A2AAdapter(BasePlatformAdapter):
             except Exception:
                 return on_timeout
 
-    def publish_task_approval(self, source, task_id, request, expires, text, observe):
-        approval_notice.publish(self, source, task_id, request, expires, text, observe)
+    def publish_task_approval(self, source, task_id, request, expires, text, observe, *, session_key=None):
+        approval_notice.publish(self, source, task_id, request, expires, text, observe, session_key)
 
     def start_approval_push(self, reply, task_id, context_id):
         _daemon_thread(lambda: approval_notice.push(self, reply, task_id, context_id), "a2a-approval-push")

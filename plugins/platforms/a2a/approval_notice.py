@@ -3,7 +3,7 @@ from concurrent.futures import Future
 import logging
 from threading import Lock
 
-from . import protocol, security
+from . import operator_answer, protocol, security
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +18,7 @@ class Reply(Future):
         self.pushing = False
         self.next_notice = None
         self.prompts = {}
+        self.reviews = {}
         self.wait_until = 0.0
         self.add_done_callback(self._wake)
 
@@ -60,12 +61,17 @@ def push(adapter, reply, task_id, context_id):
                 logger.warning("A2A approval push failed for %s; use GetTask", task_id)
 
 
-def publish(adapter, source, task_id, request, expires, text, observe):
+def publish(adapter, source, task_id, request, expires, text, observe, session_key):
+    review = operator_answer.review(adapter, source.user_id, session_key, request, expires)
+    if review:
+        text += (f" The human operator can sign /approve {request} after reviewing the exact script,"
+                 f" or /deny {request}, on this task. Unsigned answers are refused.")
     text = security.redact_outbound(text)
     context_id = source.chat_id
 
     def settled(reason):
         with adapter._pending_lock:
+            reply.reviews.pop(request, None)
             if not reply.prompts.pop(request, None) or reply.done():
                 return
             remaining = "\n".join(reply.prompts.values())
@@ -86,6 +92,8 @@ def publish(adapter, source, task_id, request, expires, text, observe):
         if not adapter.tasks.approval_status(task_id, context_id, source.user_id, protocol.STATE_INPUT_REQUIRED, combined):
             reply.prompts.pop(request)
             raise RuntimeError("A2A approval task ownership mismatch or closed task")
+        if review:
+            reply.reviews[request] = review
         reply.wait_until = max(reply.wait_until, expires)
         reply.next_notice = combined
         if not reply.pushing:

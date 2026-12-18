@@ -85,4 +85,5 @@ def publish_task_approval(adapter, ctx, data):
         raise RuntimeError("Missing task approval binding")
     expires = time.time() + max(data["timeout_s"], 0)
     adapter.publish_task_approval(ctx.source, ctx.inbound_message_id, request, expires,
-                                  _notice(data, expires), partial(observe_gateway_settle, ctx.session_key, request))
+                                  _notice(data, expires), partial(observe_gateway_settle, ctx.session_key, request),
+                                  session_key=ctx.session_key)
