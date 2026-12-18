@@ -42,13 +42,9 @@ _MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
 # after that may still see the row commit, so it must not release the media the write commits.
 native_write_started = ContextVar('native_write_started', default=False)
-# Set by the messaging ingress around ``admit_native``: True, or the busy caller's acceptance future.
-# Such an input is fenced by a later /stop or /new of its route (``fence_route``), and the future is
-# released once the input queues behind an earlier one of its chat, so a serial reader moves on
-# while acceptance itself still waits for the commit.
+# Messaging ingress: True or a busy caller's future, fenced by /stop or /new on this route.
+# Queuing releases the serial reader; acceptance still waits for the commit.
 messaging_admission: ContextVar[bool | asyncio.Future | None] = ContextVar('messaging_admission', default=None)
-
-
 # The reader doesn't yet know which profile (and hence route epoch) owns a relay frame.
 # Order arrivals and stops on one clock, then compare only against the resolved route.
 route_order = count(1)

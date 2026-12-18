@@ -162,16 +162,22 @@ def _check(home: Path, row, entry, plugin: str, enabled: list, disabled: list, t
     return failures
 
 
+# Split by plugin across three files: each plugin retains its own full seeded
+# corpus and the reader assertions below, within the runner's per-file limit.
 @pytest.fixture(scope="module")
 def _bundled_manifest_cache():
     return {}
 
 
 @pytest.mark.platforms("posix")  # a mode-000 folder is unreadable only on POSIX
-@pytest.mark.parametrize("plugin", _plugins())
+@pytest.mark.parametrize("plugin", _plugins()[::3])
 def test_every_plugin_list_reader_gives_the_loaders_verdict(
     tmp_path, monkeypatch, plugin, _bundled_manifest_cache,
 ):
+    _check_plugin(tmp_path, monkeypatch, plugin, _bundled_manifest_cache)
+
+
+def _check_plugin(tmp_path, monkeypatch, plugin, _bundled_manifest_cache):
     import hermes_constants
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
