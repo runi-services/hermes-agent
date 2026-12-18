@@ -37,20 +37,16 @@ concurrency:
 
 jobs:
   test:
-    # Six 16-core slices instead of one box: on one runner the suite is ~10 min of
-    # nearly fully packed work, and a single bigger runner (96-core) scaled ~1.8x for
-    # 3x the price because files contend for the shared machine. Separate machines
-    # scale linearly: six 16-core slices finish as fast as three 32-core ones (slowest
-    # job 338-378 s vs 365-397 s) for ~6% fewer billed vCPU-minutes.
-    # run_tests_parallel.py partitions from the checkout alone, so every slice agrees
-    # on the split without a planning job.
-    name: Run tests (${{ matrix.slice }}/6)
+    # A PR on standard runners uses two groups of six native slices. Leave
+    # the release job names and six-way release partition unchanged.
+    name: Run tests (${{ matrix.batch }}${{ matrix.slice }}/6)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         slice: [1, 2, 3, 4, 5, 6]
+        batch: ${{ fromJSON(github.event_name == 'pull_request' && '["A","B"]' || '[""]') }}
     steps:
       - name: Checkout code
         uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
@@ -116,7 +112,8 @@ jobs:
         # set is identical to the list the removed matrix job used to pass in.
         run: just test-all
         env:
-          HERMES_TEST_SLICE: ${{ matrix.slice }}/6
+          # A1..A6 = 1..6; B1..B6 = 7..12. The runner partitions from the checkout alone.
+          HERMES_TEST_SLICE: ${{ matrix.batch == 'B' && fromJSON('[0,7,8,9,10,11,12]')[matrix.slice] || matrix.slice }}/${{ strategy.job-total }}
           HERMES_TEST_FORKSERVER: "1"
           HERMES_TEST_POOLED: "1"
           HERMES_TEST_WORKERS: 4

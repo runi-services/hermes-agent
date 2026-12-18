@@ -451,6 +451,58 @@ def test_changed_entries_step(tmp_path, change, rc, listed, text):
         assert text in res.stdout
 
 
+def test_catalog_shards_cover_each_pin_once_and_reject_mixed_diffs(tmp_path):
+    repo = tmp_path / "pr"
+    files = {f"plugin-catalog/item-{i:03}.yaml": f"name: item-{i}\n" for i in range(233)}
+    _write(repo, {"README.md": "base\n"})
+    _git(repo, "init", "-qb", "main")
+    _commit(repo, "base")
+    _git(repo, "checkout", "-qb", "pr")
+    _write(repo, files)
+    _commit(repo, "pins")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+
+    def select(index, count):
+        out = tmp_path / "output"
+        out.write_text("", encoding="utf-8")
+        result = _run(_step("Find changed catalog"), tmp_path, repo, {
+            **os.environ, "GITHUB_OUTPUT": str(out), "GITHUB_WORKSPACE": str(ROOT),
+            "CATALOG_JOB_INDEX": str(index), "CATALOG_JOB_TOTAL": str(count),
+            "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"})
+        return result, out.read_text(encoding="utf-8").splitlines()
+
+    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["pinned-source-validate"]
+    strategy = job["strategy"]
+    assert strategy["fail-fast"] is False
+    assert job["timeout-minutes"] == 30
+    count = len(strategy["matrix"]["partition"])
+    assert count > 1
+    step = next(s for s in job["steps"] if s.get("id") == "changed")
+    assert step["env"]["CATALOG_JOB_INDEX"] == "${{ strategy.job-index }}"
+    assert step["env"]["CATALOG_JOB_TOTAL"] == "${{ strategy.job-total }}"
+    seen = []
+    for index in range(count):
+        result, lines = select(index, count)
+        assert result.returncode == 0, result.stderr
+        assert lines[1:-1] == sorted(files)[index::count]
+        seen.extend(lines[1:-1])
+    assert sorted(seen) == sorted(files)
+    for index, total in ((-1, count), (count, count), (0, 0), (0, "")):
+        result, lines = select(index, total)
+        assert result.returncode != 0 and not lines
+
+    # The admission check must precede partitioning, even on empty shards.
+    _git(repo, "checkout", "-qb", "mixed")
+    _write(repo, {**NEW, "scripts/tool.py": "x = 2\n"})
+    _commit(repo, "mixed")
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "mixed merge", "mixed")
+    for index in range(count):
+        result, lines = select(index, count)
+        assert result.returncode == 1 and "scripts/tool.py" in result.stdout and not lines
+
+
 def test_self_updater_allowlist_matches_only_the_reviewed_file(tmp_path, monkeypatch):
     # A maintainer-reviewed third-party download passes only at its exact repo, pin and file
     # hash: a re-pin, an edited byte or a second fetching file is gated again. Linux-only like the
