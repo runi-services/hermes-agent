@@ -17,6 +17,7 @@ import importlib
 import logging
 import os
 import threading
+import time
 from typing import Any, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
@@ -286,8 +287,6 @@ def operator_review_digest(session_key: str, request_id: str, actor: str) -> str
 
 def settle_operator_review(session_key, request_id, actor, digest, choice, expires, deadline) -> bool:
     """Recheck the pending identity and deadlines under the native settlement lock."""
-    import time
-
     with _lock:
         if (choice not in ("once", "deny") or not digest
                 or operator_review_digest(session_key, request_id, actor) != digest
