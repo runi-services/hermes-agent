@@ -480,10 +480,6 @@ INTERACTIVE=false
 if [ -t 0 ] && [ -t 1 ]; then
   INTERACTIVE=true
 fi
-NODE_DIR="${DEV_SANDBOX_NODE_DIR:-}"
-if [ -z "$NODE_DIR" ] && command -v node >/dev/null; then
-  NODE_DIR="$(dirname "$(dirname "$(command -v node)")")"
-fi
 WAYLAND_SOCKET=""
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] \
   && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
@@ -534,6 +530,9 @@ slirp_log="$SANDBOX_ROOT/root/logs/slirp.log"
 : > "$sandbox_pid_file"
 : > "$slirp_ready"
 
+# Only pass a Node header path supplied by an explicit toolchain (e.g. Nix).
+# A guessed host prefix can be hidden by a mount or point to another Node.
+# Without an override, node-gyp resolves headers for the Node it is running.
 env \
   DEV_SANDBOX_ROOT="$SANDBOX_ROOT" \
   DEV_SANDBOX_BASH="$(command -v bash)" \
@@ -541,7 +540,8 @@ env \
   DEV_SANDBOX_INTERACTIVE="$INTERACTIVE" \
   DEV_SANDBOX_USER="$SANDBOX_USER" \
   DEV_SANDBOX_HOME="$SANDBOX_HOME" \
-  DEV_SANDBOX_NODE_DIR="$NODE_DIR" \
+  DEV_SANDBOX_NODE_DIR="${DEV_SANDBOX_NODE_DIR:-}" \
+  DEV_SANDBOX_NPM_NOPROXY="${HERMES_DEV_SANDBOX_NPM_NOPROXY:-}" \
   DEV_SANDBOX_ELECTRON_LD_LIBRARY_PATH="${DEV_SANDBOX_ELECTRON_LD_LIBRARY_PATH:-}" \
   DEV_SANDBOX_XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
   DEV_SANDBOX_WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
