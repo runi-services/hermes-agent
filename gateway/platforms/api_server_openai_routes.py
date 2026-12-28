@@ -864,6 +864,8 @@ class OpenAICompatRoutesMixin:
                 logger.debug("[api_server] stream on_done hook failed", exc_info=True)
             finally:
                 stream_q.put_nowait(None)
+        from gateway.platforms.api_server_profile_work import follow
+        follow(agent_task)
         agent_task.add_done_callback(_done)
         return agent_task, agent_ref
 

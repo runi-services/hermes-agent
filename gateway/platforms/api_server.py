@@ -113,7 +113,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.display_config import resolve_display_setting
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
-from gateway.platforms import api_server_drain as _api_drain
+from gateway.platforms import api_server_drain as _api_drain, api_server_profile_work as _work
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -744,14 +744,10 @@ def _admit_api_agent_request(handler):
         draining = self._draining_response()
         if draining is not None:
             return draining
-        reservation = {"active": True}
-        token = _api_agent_request_reservation.set(reservation)
-        self._pending_agent_requests += 1
-        try:
+        with _reserve_pending_api_work(self) as reservation, _work.admitted(
+            self, _api_agent_request_reservation, reservation
+        ):
             return await handler(self, request, *args, **kwargs)
-        finally:
-            _release_pending_api_work(self, reservation)
-            _api_agent_request_reservation.reset(token)
     return _wrapped
 
 
@@ -816,7 +812,7 @@ class _IdempotencyCache:
                 self._store[key] = {"resp": resp, "fp": fingerprint, "ts": time.time()}
                 self._purge()
                 return resp
-            task = asyncio.create_task(_compute_and_store())
+            task = _work.follow(asyncio.create_task(_compute_and_store()))
             self._inflight[inflight_key] = task
 
             def _clear_inflight(done_task: asyncio.Task[Any]) -> None:
@@ -1080,6 +1076,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self.gateway_runner: Optional[Any] = None  # set by gateway/run.py
         # Admitted requests not yet in agent bookkeeping, so shutdown drain counts them.
         self._pending_agent_requests: int = 0
+        self._profile_api_work = _work.Work()
         # Daily API metrics + heartbeat stamps published to gateway runtime status (#52323).
         self._metrics_day: str = self._metrics_day_key()
         self._metrics_requests_today: int = 0
@@ -1136,7 +1133,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     def _draining_response(self) -> Optional[web.Response]:
         """Return a retryable response while the gateway drains existing work."""
-        if not self._gateway_is_draining():
+        if not self._gateway_is_draining() and _work.target() not in self._profile_api_work.closed:
             return None
         return _error_response(
             "Gateway is draining existing work; retry shortly.", 503, code="gateway_draining",
@@ -3094,7 +3091,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 await queue.put(None)
 
         # NOT in _active_run_tasks: _run_agent already counts this turn for the shutdown drain.
-        task = asyncio.create_task(_run_and_signal())
+        task = _work.follow(asyncio.create_task(_run_and_signal()))
         self._track_background_task(task)
         response = await self._prepare_sse_response(request, session_id, gateway_session_key)
         try:
@@ -3361,7 +3358,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         draining = self._draining_response()
         if draining is not None:
             return draining
-        with _reserve_pending_api_work(self) as reservation:
+        with _work.request(self), _reserve_pending_api_work(self) as reservation:
             body = {}
             with suppress(Exception):
                 body = await request.json()
@@ -3392,6 +3389,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             def _detach_fire(fire_fn, *fire_args) -> web.Response:
                 # The done callback owns the reservation once the task is detached.
                 task = asyncio.create_task(_api_runs.on_turn_executor(fire_fn, *fire_args, adapters=adapters, loop=loop))
+                _work.follow(task)
                 reservation["detached"] = True
                 task.add_done_callback(lambda _task: _release_pending_api_work(self, reservation))
                 self._track_background_task(task, tolerate_missing=True)
@@ -3532,6 +3530,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             usage["runtime"] = runtime
         return result, usage
 
+    @_work.running
     async def _run_agent(
         self, user_message: str, conversation_history: list[dict[str, str]],
         ephemeral_system_prompt: Optional[str] = None, session_id: Optional[str] = None,

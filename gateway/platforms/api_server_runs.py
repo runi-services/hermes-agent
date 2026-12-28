@@ -29,7 +29,7 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
-from gateway.platforms import api_server_drain
+from gateway.platforms import api_server_drain, api_server_profile_work
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
@@ -132,6 +132,7 @@ def _submit_api_worker(loop, fn, *, drain_gate=None):
     if drain_gate is not None:
         drain_gate.acquire()
     ran = []
+    release_profile = api_server_profile_work.retain()
 
     def _release():
         global _API_WORKER_LIVE
@@ -140,6 +141,7 @@ def _submit_api_worker(loop, fn, *, drain_gate=None):
             _API_WORKER_LOCK.notify_all()
         if drain_gate is not None:
             drain_gate.release()
+        release_profile()
 
     def _counted():
         ran.append(True)
@@ -934,6 +936,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     with suppress(TypeError):
         self._background_tasks.add(task)  # tracked for shutdown drain
     if hasattr(task, "add_done_callback"):
+        api_server_profile_work.follow(task)
         task.add_done_callback(self._background_tasks.discard)
     return _accepted_response(run_id, "started", gateway_session_key, replayed=False)
 

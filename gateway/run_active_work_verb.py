@@ -13,6 +13,12 @@ import threading
 from typing import Any, Callable
 
 
+def _api_work(runner):
+    from gateway.config import Platform
+    adapter = getattr(runner, "adapters", {}).get(Platform.API_SERVER)
+    return getattr(adapter, "_profile_api_work", None)
+
+
 def _profile_units(runner, profile: str, units: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What an ``unserve-profile`` of *profile* stops (``stop_authority_work``): its chat turns (session
     keys in its namespace) plus its authority's managed turns and cron runs. Delegations survive it."""
@@ -25,6 +31,9 @@ def _profile_units(runner, profile: str, units: list[dict[str, Any]]) -> list[di
     authority = registry.for_home(home) if registry is not None and home is not None else None
     from gateway.session_runtime_workers import managed_worker_units, side_agents
 
+    work = _api_work(runner)
+    if work is not None:
+        mine.extend({"kind": "api", "pid": os.getpid()} for _ in range(work.count(profile)))
     crons = len(getattr(authority, "_cron_cancellations", None) or {})
     sides = len(side_agents(authority)) if authority is not None else 0
     pid = os.getpid()
@@ -49,7 +58,11 @@ def active_work_verb(runner, loop) -> Callable[[dict[str, Any]], dict[str, Any]]
                 units = annotate_waiting_prompts(runner, list(runner._describe_active_work()))  # delegations included (restart_when_idle)
                 if scoped:
                     units = _profile_units(runner, profile, units)
-                    box.append({"active_agents": len(units), "active_work": units, "profile": profile})
+                    work = _api_work(runner)
+                    # Missing support or a read of zero without closed admission is not a drain.
+                    admission = "unavailable" if work is None else ("closed" if profile in work.closed else "open")
+                    box.append({"active_agents": len(units), "active_work": units, "profile": profile,
+                                "api_admission": admission})
                 else:
                     box.append({"active_agents": runner._active_work_count(), "active_work": units})
             finally:
