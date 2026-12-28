@@ -46,7 +46,7 @@ class _Ticket:
                 del self.work.live[self]
 
 
-_current = ContextVar("api_work_ticket", default=None)
+_current: ContextVar[_Ticket | None] = ContextVar("api_work_ticket", default=None)
 
 
 def target():

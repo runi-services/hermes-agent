@@ -188,3 +188,140 @@ async def test_detached_task_keeps_its_profile_until_done(stream):
         release.set()
         await task
     await async_wait_until(lambda: ledger.count("alpha") == 0)
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authority_cwd_in_tmp")
+@pytest.mark.parametrize("during_commit", [True, False])
+async def test_orphaned_fifo_stays_busy_through_settlement(api, owner, monkeypatch, during_commit):
+    from gateway import session_runtime_workers as workers
+    from gateway.run_active_work_verb import _profile_units
+    from gateway.session_api_turn import admit_api_turn_async, observe_api_turn
+    from tests.gateway.test_owner_loop_writes_create_api import _handle
+    from tests.waiting import async_wait_until
+
+    entered, release, scheduled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = workers.tracked_write
+    refs = []
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    def park(ref):
+        refs.append(ref)
+        scheduled.set()
+
+    async def observe():
+        with work.request(api):
+            admitted = await admit_api_turn_async(api, session_id="sample", user_message="test", conversation_history=[])
+            await observe_api_turn(admitted)
+
+    monkeypatch.setattr(workers, "tracked_write", blocked)
+    monkeypatch.setattr(owner, "_schedule", park)
+    owner.runner._handle_message = _handle
+    profile = work.target()
+    runner = SimpleNamespace(adapters={Platform.API_SERVER: api}, _served_profile_homes={profile: "local"},
+                             session_authorities=SimpleNamespace(for_home=lambda home: owner))
+    task = asyncio.create_task(observe())
+    await asyncio.wait_for(entered.wait(), 5)
+    if not during_commit:
+        release.set()
+        await asyncio.wait_for(scheduled.wait(), 5)
+    with api._profile_api_work.drain(profile):
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        committing = _profile_units(runner, profile, [])
+        release.set()
+        await asyncio.wait_for(scheduled.wait(), 5)
+        await async_wait_until(lambda: not workers.mutation_tasks(owner))
+        queued = _profile_units(runner, profile, [])
+        owner.runner.adapters = runner.adapters
+        assert _profile_units(owner.runner, profile, [])
+        assert not _profile_units(runner, "beta", [])
+        await owner._drain(refs[0])
+        await async_wait_until(lambda: not _profile_units(runner, profile, []))
+        assert committing and queued
+
+
+@pytest.mark.asyncio
+async def test_terminal_stream_write_remains_busy(monkeypatch):
+    from gateway.platforms.api_server_runs import _RunStream
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    stream = adapter._run_streams["sample"] = _RunStream()
+    stream.put_nowait({"event": "run.completed"})
+    stream.put_nowait(None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = web.StreamResponse.write
+
+    async def slow(response, data):
+        if b"run.completed" in data:
+            entered.set()
+            await release.wait()
+        return await original(response, data)
+
+    monkeypatch.setattr(web.StreamResponse, "write", slow)
+    monkeypatch.setattr(adapter, "_request_owns_run", lambda *_: True)
+    monkeypatch.setattr(adapter, "_check_run_auth", lambda *a, **k: None)
+    app = web.Application()
+    app.router.add_get("/events/{run_id}", adapter._handle_run_events)
+    async with TestClient(TestServer(app)) as client:
+        task = asyncio.ensure_future(client.get("/events/sample"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with adapter._profile_api_work.drain(work.target()):
+                assert adapter._profile_api_work.count(work.target()) == 1
+                assert (await client.get("/events/sample")).status == 503
+        finally:
+            release.set()
+            await (await task).read()
+        assert not adapter._profile_api_work.count(work.target())
+
+
+@pytest.mark.asyncio
+async def test_cron_body_is_reserved_before_trigger():
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def read():
+        entered.set()
+        await release.wait()
+        return {}
+
+    with (patch.object(adapter, "_cron_request_guard", return_value=("sample", None)),
+          patch.object(adapter, "_job_response", return_value=None)):
+        from unittest.mock import Mock
+        task = asyncio.create_task(adapter._handle_run_job(Mock(spec=web.Request, json=read)))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with adapter._profile_api_work.drain(work.target()):
+                assert adapter._profile_api_work.count(work.target()) == 1
+        finally:
+            release.set()
+            await task
+    assert not adapter._profile_api_work.count(work.target())
+
+
+@pytest.mark.asyncio
+async def test_cron_worker_outlives_cancelled_waiter():
+    from gateway.platforms.api_server_runs import on_turn_executor
+    from tests.waiting import async_wait_until
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    entered, release = threading.Event(), threading.Event()
+
+    def run():
+        entered.set()
+        release.wait(10)
+
+    try:
+        with work.request(adapter):
+            task = work.follow(asyncio.create_task(on_turn_executor(run)))
+            await async_wait_until(entered.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert adapter._profile_api_work.count(work.target()) == 1
+    finally:
+        release.set()
+    await async_wait_until(lambda: not adapter._profile_api_work.count(work.target()))

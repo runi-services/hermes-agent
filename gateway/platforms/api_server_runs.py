@@ -97,7 +97,7 @@ def wait_api_workers_idle(timeout: float | None = None) -> bool:
 async def on_turn_executor(fn, /, *args, **kwargs):
     """``asyncio.to_thread`` (context copied the same way) on the API turn executor."""
     call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(api_turn_executor(), call)
+    return await _submit_api_worker(asyncio.get_running_loop(), call)
 
 
 class _ReleaseUnlessRun(concurrent.futures.Executor):
@@ -1303,6 +1303,14 @@ async def _handle_run_events(self, request: web.Request, *, _api_server) -> web.
     run_id = request.match_info["run_id"]
     if not self._request_owns_run(request, run_id):
         return _run_not_found(_api_server._openai_error, run_id)
+    draining = self._draining_response()
+    if draining is not None:
+        return draining
+    with api_server_profile_work.request(self):
+        return await _write_run_events(self, request, run_id, _api_server)
+
+
+async def _write_run_events(self, request, run_id, _api_server):
     # Allow subscribing slightly before the run is registered (race window).
     # Confirm the force-kill actually reaped the process before we clear its PID file / scoped locks.
     # SIGKILL can fail to take (e.g. an uninterruptible-sleep or zombie-reaping parent), and if we blindly

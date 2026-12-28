@@ -29,11 +29,25 @@ def _profile_units(runner, profile: str, units: list[dict[str, Any]]) -> list[di
     home = (getattr(runner, "_served_profile_homes", None) or {}).get(profile)
     registry = getattr(runner, "session_authorities", None)
     authority = registry.for_home(home) if registry is not None and home is not None else None
-    from gateway.session_runtime_workers import managed_worker_units, side_agents
+    if registry is None and (single := getattr(runner, "session_authority", None)) is not None:
+        from gateway.session_authorities import served_profile_name
+        if served_profile_name(single.profile_id) == profile:
+            authority = single
+    from gateway.session_runtime_workers import managed_worker_units, mutation_tasks, side_agents
 
     work = _api_work(runner)
     if work is not None:
         mine.extend({"kind": "api", "pid": os.getpid()} for _ in range(work.count(profile)))
+        # A cancelled observer leaves its shielded commit and canonical FIFO alive. When
+        # the request ledger goes quiet, keep a busy sentinel until both have settled.
+        if home is not None and registry is not None and authority is None:
+            mine.append({"kind": "authority_unavailable", "pid": os.getpid()})
+        if not mine and authority is not None:
+            from gateway.session_persistence import authority_persistence
+            if mutation_tasks(authority) or authority_persistence(authority).admissions.has_pending(
+                statuses=frozenset({"queued", "started", "unknown"})
+            ):
+                mine.append({"kind": "admission", "pid": os.getpid()})
     crons = len(getattr(authority, "_cron_cancellations", None) or {})
     sides = len(side_agents(authority)) if authority is not None else 0
     pid = os.getpid()

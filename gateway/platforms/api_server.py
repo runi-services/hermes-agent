@@ -3318,21 +3318,22 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         job_id, err = self._cron_request_guard(request, need_job_id=True, check_draining=True)
         if err:
             return err
-        # Optional transient per-run context (standalone `hermes cron run` /
-        # cronjob(action='run', prompt=...)) — same cap + scan as a stored prompt.
-        extra_prompt = body = None
-        with suppress(Exception):
-            body = await request.json()
-        if isinstance(body, dict):
-            raw_prompt = body.get("prompt")
-            if raw_prompt is not None:
-                extra_prompt = str(raw_prompt)
-                prompt_err = self._validate_cron_prompt(extra_prompt)
-                if prompt_err:
-                    return prompt_err
-                extra_prompt = extra_prompt or None
-        return self._job_response(
-            lambda jid: _cron_trigger(jid, extra_prompt=extra_prompt) if _cron_trigger is not None else None, job_id, notify=False)
+        with _work.request(self), _reserve_pending_api_work(self):
+            # Optional transient per-run context (standalone `hermes cron run` /
+            # cronjob(action='run', prompt=...)) — same cap + scan as a stored prompt.
+            extra_prompt = body = None
+            with suppress(Exception):
+                body = await request.json()
+            if isinstance(body, dict):
+                raw_prompt = body.get("prompt")
+                if raw_prompt is not None:
+                    extra_prompt = str(raw_prompt)
+                    prompt_err = self._validate_cron_prompt(extra_prompt)
+                    if prompt_err:
+                        return prompt_err
+                    extra_prompt = extra_prompt or None
+            return self._job_response(
+                lambda jid: _cron_trigger(jid, extra_prompt=extra_prompt) if _cron_trigger is not None else None, job_id, notify=False)
 
     async def _handle_cron_fire(self, request: web.Request) -> web.Response:
         """POST /api/cron/fire — Chronos fire webhook (NAS -> agent), authenticated by a
@@ -3402,7 +3403,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # Persist the attempt + exact store owner before acknowledging NAS (a failure is retryable, the
             # reservation stays attached); ``fire_at`` lets a redelivery of a slot already taken lose.
             try:
-                claimed_job = await asyncio.to_thread(
+                claimed_job = await _api_runs.on_turn_executor(
                     provider.claim_fire, job_id, **provider_claim_fire_kwargs(provider, occurrence=(body or {}).get("fire_at")))
             except Exception as exc:
                 logger.error("cron fire admission failed for %s: %s", job_id, exc)
