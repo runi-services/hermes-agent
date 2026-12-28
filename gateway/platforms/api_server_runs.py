@@ -29,7 +29,7 @@ except ImportError:
     # would reset the already-imported ``web`` to None (500 on POST /v1/runs).
     RequestKey = None  # type: ignore[assignment,misc]
 
-from gateway.platforms import api_server_drain
+from gateway.platforms import api_server_drain, api_server_profile_work
 from gateway.platforms.api_server_room_grants import _json_error, _room_grant_error_response, room_run_claims
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
@@ -97,7 +97,7 @@ def wait_api_workers_idle(timeout: float | None = None) -> bool:
 async def on_turn_executor(fn, /, *args, **kwargs):
     """``asyncio.to_thread`` (context copied the same way) on the API turn executor."""
     call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(api_turn_executor(), call)
+    return await _submit_api_worker(asyncio.get_running_loop(), call)
 
 
 class _ReleaseUnlessRun(concurrent.futures.Executor):
@@ -132,6 +132,7 @@ def _submit_api_worker(loop, fn, *, drain_gate=None):
     if drain_gate is not None:
         drain_gate.acquire()
     ran = []
+    release_profile = api_server_profile_work.retain()
 
     def _release():
         global _API_WORKER_LIVE
@@ -140,6 +141,7 @@ def _submit_api_worker(loop, fn, *, drain_gate=None):
             _API_WORKER_LOCK.notify_all()
         if drain_gate is not None:
             drain_gate.release()
+        release_profile()
 
     def _counted():
         ran.append(True)
@@ -934,6 +936,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     with suppress(TypeError):
         self._background_tasks.add(task)  # tracked for shutdown drain
     if hasattr(task, "add_done_callback"):
+        api_server_profile_work.follow(task)
         task.add_done_callback(self._background_tasks.discard)
     return _accepted_response(run_id, "started", gateway_session_key, replayed=False)
 
@@ -1300,6 +1303,14 @@ async def _handle_run_events(self, request: web.Request, *, _api_server) -> web.
     run_id = request.match_info["run_id"]
     if not self._request_owns_run(request, run_id):
         return _run_not_found(_api_server._openai_error, run_id)
+    draining = self._draining_response()
+    if draining is not None:
+        return draining
+    with api_server_profile_work.http_request(self):
+        return await _write_run_events(self, request, run_id, _api_server)
+
+
+async def _write_run_events(self, request, run_id, _api_server):
     # Allow subscribing slightly before the run is registered (race window).
     # Confirm the force-kill actually reaped the process before we clear its PID file / scoped locks.
     # SIGKILL can fail to take (e.g. an uninterruptible-sleep or zombie-reaping parent), and if we blindly

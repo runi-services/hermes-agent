@@ -856,6 +856,8 @@ class OpenAICompatRoutesMixin:
         agent_task = asyncio.ensure_future((run_agent or self._run_agent)(
             stream_delta_callback=_on_delta, reasoning_callback=_on_reasoning, status_callback=_on_status,
             agent_ref=agent_ref, **run_kwargs))
+        from gateway.platforms.api_server_profile_work import retain
+        release = retain()
         def _done(fut):
             try:
                 if on_done is not None:
@@ -863,7 +865,10 @@ class OpenAICompatRoutesMixin:
             except Exception:
                 logger.debug("[api_server] stream on_done hook failed", exc_info=True)
             finally:
-                stream_q.put_nowait(None)
+                try:
+                    stream_q.put_nowait(None)
+                finally:
+                    release()
         agent_task.add_done_callback(_done)
         return agent_task, agent_ref
 
