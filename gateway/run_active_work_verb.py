@@ -40,7 +40,13 @@ def _profile_units(runner, profile: str, units: list[dict[str, Any]]) -> list[di
         mine.extend({"kind": "api", "pid": os.getpid()} for _ in range(work.count(profile)))
         # A cancelled observer leaves its shielded commit and canonical FIFO alive. When
         # the request ledger goes quiet, keep a busy sentinel until both have settled.
-        if home is not None and registry is not None and authority is None:
+        if registry is not None and home is None:
+            # Launch and newly attached slots can precede the served-home map.
+            from gateway.session_authorities import local_bots
+            owners = [bot for bot in local_bots(runner) if bot.name == profile]
+            if len(owners) == 1 and not owners[0].problem:
+                authority = owners[0].authority
+        if registry is not None and authority is None:
             mine.append({"kind": "authority_unavailable", "pid": os.getpid()})
         if not mine and authority is not None:
             from gateway.session_persistence import authority_persistence

@@ -1306,7 +1306,7 @@ async def _handle_run_events(self, request: web.Request, *, _api_server) -> web.
     draining = self._draining_response()
     if draining is not None:
         return draining
-    with api_server_profile_work.request(self):
+    with api_server_profile_work.http_request(self):
         return await _write_run_events(self, request, run_id, _api_server)
 
 

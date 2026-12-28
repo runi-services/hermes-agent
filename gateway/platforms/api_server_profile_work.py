@@ -1,6 +1,7 @@
 """Loop-owned profile API reservations; executor completion may arrive on a worker thread."""
 from __future__ import annotations
 
+import asyncio
 import threading
 from functools import wraps
 from contextlib import contextmanager
@@ -93,8 +94,19 @@ def running(handler):
 
 
 @contextmanager
-def admitted(adapter, reservation_var, reservation):
+def http_request(adapter):
+    # aiohttp finishes the response (including JSON writes) on the per-request
+    # task after the handler returns. Request.task is the keep-alive connection.
     with request(adapter):
+        task = asyncio.current_task()
+        if task is not None:
+            follow(task)
+        yield
+
+
+@contextmanager
+def admitted(adapter, reservation_var, reservation):
+    with http_request(adapter):
         token = reservation_var.set(reservation)
         try:
             yield

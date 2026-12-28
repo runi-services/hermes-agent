@@ -3318,7 +3318,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         job_id, err = self._cron_request_guard(request, need_job_id=True, check_draining=True)
         if err:
             return err
-        with _work.request(self), _reserve_pending_api_work(self):
+        with _work.http_request(self), _reserve_pending_api_work(self):
             # Optional transient per-run context (standalone `hermes cron run` /
             # cronjob(action='run', prompt=...)) — same cap + scan as a stored prompt.
             extra_prompt = body = None
@@ -3359,7 +3359,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         draining = self._draining_response()
         if draining is not None:
             return draining
-        with _work.request(self), _reserve_pending_api_work(self) as reservation:
+        with _work.http_request(self), _reserve_pending_api_work(self) as reservation:
             body = {}
             with suppress(Exception):
                 body = await request.json()

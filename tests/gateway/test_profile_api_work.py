@@ -239,10 +239,16 @@ async def test_orphaned_fifo_stays_busy_through_settlement(api, owner, monkeypat
         queued = _profile_units(runner, profile, [])
         owner.runner.adapters = runner.adapters
         assert _profile_units(owner.runner, profile, [])
-        assert not _profile_units(runner, "beta", [])
+        from gateway.session_authorities import SessionAuthorities
+        registry = SessionAuthorities(owner.profile_id)
+        registry.add(owner.profile_id, owner)
+        launch = SimpleNamespace(session_authorities=registry, adapters=runner.adapters)
+        unmapped = _profile_units(launch, profile, [])
         await owner._drain(refs[0])
         await async_wait_until(lambda: not _profile_units(runner, profile, []))
-        assert committing and queued
+        assert committing and queued and unmapped
+        assert not _profile_units(launch, profile, [])
+        assert _profile_units(launch, "unresolved", [])[0]["kind"] == "authority_unavailable"
 
 
 @pytest.mark.asyncio
@@ -325,3 +331,40 @@ async def test_cron_worker_outlives_cancelled_waiter():
     finally:
         release.set()
     await async_wait_until(lambda: not adapter._profile_api_work.count(work.target()))
+
+
+@pytest.mark.asyncio
+async def test_json_write_keeps_reservation_through_response(monkeypatch):
+    from tests.waiting import async_wait_until
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = web.Response.write_eof
+    profile = work.target()
+
+    async def slow(response, data=b""):
+        entered.set()
+        await release.wait()
+        await original(response, data)
+
+    @_admit_api_agent_request
+    async def turn(self, request):
+        return web.json_response({"result": "done"})
+
+    async def dispatch(request):
+        return await turn(adapter, request)
+
+    app = web.Application()
+    app.router.add_post("/turn", dispatch)
+    monkeypatch.setattr(web.Response, "write_eof", slow)
+    monkeypatch.setattr(adapter, "_check_auth", lambda request: None)
+    async with TestClient(TestServer(app)) as client:
+        task = asyncio.create_task(client.post("/turn"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with adapter._profile_api_work.drain(profile):
+                assert adapter._profile_api_work.count(profile) == 1
+                assert not adapter._profile_api_work.count("beta")
+        finally:
+            release.set()
+            assert (await (await task).json())["result"] == "done"
+        await async_wait_until(lambda: not adapter._profile_api_work.count(profile))
