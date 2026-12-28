@@ -215,6 +215,15 @@ describe('GeminiLiveSession', () => {
     session.close()
   })
 
+  it('reports a rejected delegation without ending the call or exposing its error', async () => {
+    const { handlers, session, ws } = await startLiveSession()
+    vi.mocked(handlers.onDelegation).mockRejectedValueOnce(new Error('private detail'))
+    ws.receive({ toolCall: { functionCalls: [{ args: {}, id: 'id', name: 'ask_hermes' }] } })
+    expect(handlers.onDelegation).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(handlers.onError).toHaveBeenCalledWith('Voice delegation failed.', false))
+    session.close()
+  })
+
   it('handles ask_hermes, steer_hermes, and cancel_hermes tool calls with immediate responses', async () => {
     const { handlers, session, ws } = await startLiveSession()
 
@@ -236,7 +245,7 @@ describe('GeminiLiveSession', () => {
     )
     expect(ws.parsedSent().at(-1)).toEqual({
       toolResponse: {
-        functionResponses: [{ id: 'call-1', name: 'ask_hermes', response: { status: 'working', scheduling: 'SILENT' } }]
+        functionResponses: [{ id: 'call-1', name: 'ask_hermes', response: { status: 'working' }, scheduling: 'SILENT' }]
       }
     })
 
@@ -252,7 +261,9 @@ describe('GeminiLiveSession', () => {
     })
     expect(ws.parsedSent().at(-1)).toEqual({
       toolResponse: {
-        functionResponses: [{ id: 'call-2', name: 'steer_hermes', response: { status: 'steered', scheduling: 'SILENT' } }]
+        functionResponses: [
+          { id: 'call-2', name: 'steer_hermes', response: { status: 'steered' }, scheduling: 'SILENT' }
+        ]
       }
     })
 
@@ -266,7 +277,9 @@ describe('GeminiLiveSession', () => {
     expect(handlers.onDelegation).toHaveBeenLastCalledWith('call-1', expect.any(Array), { action: 'cancel' })
     expect(ws.parsedSent().at(-1)).toEqual({
       toolResponse: {
-        functionResponses: [{ id: 'call-3', name: 'cancel_hermes', response: { status: 'cancelled', scheduling: 'SILENT' } }]
+        functionResponses: [
+          { id: 'call-3', name: 'cancel_hermes', response: { status: 'cancelled' }, scheduling: 'SILENT' }
+        ]
       }
     })
 

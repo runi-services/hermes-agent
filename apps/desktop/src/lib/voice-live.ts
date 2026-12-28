@@ -230,7 +230,7 @@ export interface VoiceLiveHandlers {
   /** Live voice model asked the backend (Hermes) for help. `context` is the recent
    *  transcript window, newest last — GPT-Live delegations carry no text, while
    *  Gemini Live passes the explicit request/action via `options`. */
-  onDelegation: (delegationId: string, context: LiveTranscriptFragment[], options?: VoiceLiveDelegationOptions) => void
+  onDelegation: (delegationId: string, context: LiveTranscriptFragment[], options?: VoiceLiveDelegationOptions) => Promise<void> | void
   /** Vendor-side error. `fatal` when the session is gone. */
   onError: (message: string, fatal: boolean) => void
   /** `session.closed` arrived (or the transport dropped without it). */
@@ -252,6 +252,11 @@ export interface VoiceLiveHandlers {
   onUserSpeaking?: (speaking: boolean) => void
   /** Auto moved this call off the subscription (plan refused or allowance spent) onto the API key. */
   onAuthFallback?: (fallback: LiveAuthFallback) => void
+}
+
+// Start immediately: a steer or cancel can arrive while the ask is still pending.
+export function dispatchLiveDelegation(handlers: VoiceLiveHandlers, ...args: Parameters<VoiceLiveHandlers['onDelegation']>): void {
+  void handlers.onDelegation(...args)?.catch(() => handlers.onError('Voice delegation failed.', false))
 }
 
 const CLOSE_TIMEOUT_MS = 15_000
@@ -566,11 +571,14 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   /** How far the call's clock runs behind wall time, from the least-delayed event seen so far. */
   private clockLagMs: null | number = null
   /** Results wait here while the voice is still voicing the previous one (voice-live-commentary.ts). */
-  private readonly commentary = new LiveCommentaryQueue((delegationId, content) => {
-    this.relaying = true
-    this.relayFromMs = this.callClockNow()
-    this.appendCommentary(delegationId, content)
-  })
+  private readonly commentary = new LiveCommentaryQueue(
+    (delegationId, content) => {
+      this.relaying = true
+      this.relayFromMs = this.callClockNow()
+      this.appendCommentary(delegationId, content)
+    },
+    () => this.utterances.pending
+  )
   sessionId: null | string = null
   /** A call on Nous credits: the gateway session the backend ends at hang-up (`release_id` in the
    *  session answer; `handleStarted` replaces `sessionId` with the vendor's own id). Cleared once
@@ -588,6 +596,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.owner = owner
     this.utterances = new LiveUtteranceHold({
       activeDelegationId: () => this.activeDelegationId,
+      asideExpired: () => this.commentary.clear(),
       contextWindow: () => this.contextWindow(),
       delegationRecovered: id => this.delegationOpened(id),
       finalized: () => this.finalized,
@@ -969,6 +978,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   }
 
   dropQueuedSpeech(): void {
+    this.utterances.releaseAsides()
     this.commentary.clear()
   }
 

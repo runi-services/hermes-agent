@@ -273,6 +273,18 @@ afterEach(() => {
 })
 
 describe('RealtimeSocketLiveSession (Grok Voice)', () => {
+  it('ignores inherited and non-string event names before handling a valid event', async () => {
+    installApi()
+    const { session, socket } = await connect()
+
+    socket.receive({ type: '__proto__' })
+    socket.receive({ type: ['session.updated'] })
+    expect(forced(socket)).toEqual([])
+    socket.receive({ type: 'session.updated' })
+    expect(forced(socket)).toEqual(['Hey, what can I do?'])
+    session.close()
+  })
+
   it('dials with the minted token and sends the server-built session.update first', async () => {
     const api = installApi()
     const { session, socket } = await connect()
@@ -298,6 +310,16 @@ describe('RealtimeSocketLiveSession (Grok Voice)', () => {
     quiet.socket.receive({ type: 'session.updated' })
     expect(forced(quiet.socket)).toEqual([])
     quiet.session.close()
+  })
+
+  it('reports a rejected delegation without ending the call or exposing its error', async () => {
+    installApi('')
+    const { h: handlers, session, socket } = await connect()
+    vi.mocked(handlers.onDelegation).mockRejectedValueOnce(new Error('private detail'))
+    finishCall(socket, { args: {}, callId: 'id', name: 'ask_hermes' })
+    expect(handlers.onDelegation).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(handlers.onError).toHaveBeenCalledWith('Voice delegation failed.', false))
+    session.close()
   })
 
   it('turns ask_hermes into a delegation carrying the whole request and speaks the reply verbatim', async () => {

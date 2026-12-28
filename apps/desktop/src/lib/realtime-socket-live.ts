@@ -13,6 +13,7 @@ import {
 } from './realtime-socket-vendors'
 import {
   chunkForCommentary,
+  dispatchLiveDelegation,
   type LiveHistoryMessage,
   type LiveTranscriptFragment,
   parseAuthFallback,
@@ -354,7 +355,11 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
       return
     }
 
-    this.eventHandlers[String(event.type ?? '')]?.(event)
+    const type = event?.type
+
+    if (typeof type === 'string' && Object.hasOwn(this.eventHandlers, type)) {
+      this.eventHandlers[type]?.(event)
+    }
   }
 
   private onConfigured(): void {
@@ -522,7 +527,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
       this.turns.requestResponse()
     }
 
-    this.handlers.onDelegation(delegationId, this.contextWindow(), {
+    dispatchLiveDelegation(this.handlers, delegationId, this.contextWindow(), {
       action: tool.action,
       ...(request ? { request } : {})
     })

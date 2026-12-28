@@ -231,7 +231,10 @@ _RICH_PROTECTED_REGION_RE = re.compile(
     r'(?:```[^\n]*\n[\s\S]*?```)'                       # fenced code block
     r'|(?:^[^\n]*\|[^\n]*\n'                            # table header row (has a pipe)
     r'[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*'  # delimiter
-    r'(?:\n[^\n]*\|[^\n]*)*)',                          # data rows (newline-led, trailing \n left for prose)
+    r'(?:\n[^\n]*\|[^\n]*)*)'                           # data rows (newline-led, trailing \n left for prose)
+    # After a failed opener, later triples on this line have the same first
+    # newline and possible closers. Consume the rest once, still as prose.
+    r'|(?P<unclosed>```[^\n]*)',
     re.MULTILINE)
 
 
@@ -291,6 +294,8 @@ def rich_normalize_linebreaks(text: str) -> str:
     out: list[str] = []
     pos = 0
     for m in _RICH_PROTECTED_REGION_RE.finditer(text):
+        if m.lastgroup == "unclosed":
+            continue
         out.append(re.sub(r'(?<!\n)\n(?!\n)', '  \n', _rich_separate_ordered_lists(text[pos:m.start()])))
         out.append(m.group(0))  # protected region kept verbatim
         pos = m.end()

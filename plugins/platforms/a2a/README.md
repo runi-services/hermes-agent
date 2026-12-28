@@ -73,7 +73,8 @@ via `tasks/get`.
   the first caller to send to one claims it, a shared-token caller included.
 - Inbound text — including `/`-prefixed text — is run through
   prompt-injection filters and framed as untrusted peer input; remote peers
-  cannot invoke operator slash commands.
+  cannot invoke operator slash commands, and `@` context references in their
+  text stay literal (nothing from this host is attached for them).
 - Outbound text is scrubbed of credential-shaped strings.
 - A blocking gateway approval reports `INPUT_REQUIRED` on its original task.
   Look for the operation, risk, request ID and UTC expiry in `status.message`.

@@ -38,6 +38,7 @@ import { ReasoningPicker } from '@/components/ReasoningPicker'
 import { GatewayClient, type ConnectionState } from '@/lib/gatewayClient'
 import { EventsFeedClient } from '@/lib/eventsFeedClient'
 import { api } from '@/lib/api'
+import { persistentOfferedIn } from '@/lib/reasoning-effort'
 import {
   EVENTS_MAX_RECONNECT_ATTEMPTS,
   eventsGaveUpMessage,
@@ -187,6 +188,10 @@ export function ChatSidebar({
   // (currently unused) ModelInfoCard surfaces, so the dashboard exposes a
   // control to *set* the level, not just a read-only "Reasoning" badge.
   const [supportsReasoning, setSupportsReasoning] = useState(false)
+  // A new scope must not render even one frame with the previous scope's offer.
+  const modelScope = useMemo(() => ({ channel, profile, version }), [channel, profile, version])
+  const [persistentScope, setPersistentScope] = useState<typeof modelScope | null>(null)
+  const persistentOffered = persistentScope === modelScope
   // Bumped on model change/save so ReasoningPicker re-reads the saved effort
   // (config is profile-scoped the same way the model badge is).
   const [modelRefreshKey, setModelRefreshKey] = useState(0)
@@ -197,19 +202,41 @@ export function ChatSidebar({
   // session is how the running chat adopts it; we confirm before discarding it).
   const [pendingReloadModel, setPendingReloadModel] = useState<string | null>(null)
 
+  const modelRequest = useRef(0)
   const refreshEffectiveModel = useCallback(() => {
+    const generation = ++modelRequest.current
     void api
       .getModelInfo(profile)
       .then(r => {
+        if (generation !== modelRequest.current) return
         if (r?.model) setEffectiveModel(String(r.model))
         setSupportsReasoning(!!r?.capabilities?.supports_reasoning)
+        // GPT-6.3 Astra Persistent: offered only when the catalog marks this
+        // route `persistent_reasoning` (backend signal, never the slug).
+        const model = String(r?.model ?? '')
+        const provider = String(r?.provider ?? '')
+        if (model && provider) {
+          void api
+            .getModelOptions(profile)
+            .then(options => {
+              if (generation === modelRequest.current && persistentOfferedIn(options, provider, model)) {
+                setPersistentScope(modelScope)
+              }
+            })
+            .catch(() => {}) // Unavailable until the current request confirms support.
+        }
         // Bump so ReasoningPicker re-reads the saved effort for the new model.
         setModelRefreshKey(k => k + 1)
       })
       .catch(() => {
         // Best-effort: keep the last known label rather than blanking it.
       })
-  }, [profile])
+  }, [modelScope, profile])
+
+  function refreshAfterPicker() {
+    setPersistentScope(null)
+    refreshEffectiveModel()
+  }
 
   // Profile or PTY channel change tears down both WebSockets. Bump `version`
   // (same path as the manual Reconnect button) so the gateway client is
@@ -559,6 +586,9 @@ export function ChatSidebar({
   // (a profile/channel switch bumps `version`).
   useEffect(() => {
     refreshEffectiveModel()
+    return () => {
+      modelRequest.current += 1
+    }
   }, [refreshEffectiveModel, version])
 
   const reconnect = useCallback(() => {
@@ -620,6 +650,7 @@ export function ChatSidebar({
             currentModel={modelName}
             profile={profile}
             refreshKey={modelRefreshKey}
+            persistentOffered={persistentOffered}
             onChanged={effort =>
               setModelNotice(
                 `Reasoning effort set to ${effort}. Run /new or refresh the page to apply it to this chat.`
@@ -704,7 +735,7 @@ export function ChatSidebar({
             // confirm_required => the dialog shows the expensive-model prompt
             // and calls back; don't announce until the user confirms.
             if (!result.confirm_required) {
-              refreshEffectiveModel()
+              refreshAfterPicker()
               // Ask before reloading: applying the model starts a fresh chat.
               setPendingReloadModel(model.split('/').slice(-1)[0])
             }
@@ -712,7 +743,7 @@ export function ChatSidebar({
           }}
           onClose={() => {
             setModelOpen(false)
-            refreshEffectiveModel()
+            refreshAfterPicker()
           }}
         />
       )}
