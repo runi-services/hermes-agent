@@ -4,6 +4,7 @@ import { GeminiCaptionFilter } from './gemini-live-captions'
 import { base64FromBytes, bytesFromBase64, float32ToPcm16, resampleLinear } from './live-pcm'
 import {
   chunkForCommentary,
+  dispatchLiveDelegation,
   greetingInstruction,
   type LiveHistoryMessage,
   type LiveTranscriptFragment,
@@ -1001,7 +1002,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             functionResponses: [{ id: callId, name: call.name, response: { status: 'working' }, scheduling: 'SILENT' }]
           }
         })
-        this.handlers.onDelegation(callId, this.contextWindow(), {
+        dispatchLiveDelegation(this.handlers, callId, this.contextWindow(), {
           action: 'ask',
           ...(request ? { request } : {})
         })
@@ -1021,7 +1022,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             functionResponses: [{ id: callId, name: call.name, response: { status: 'steered' }, scheduling: 'SILENT' }]
           }
         })
-        this.handlers.onDelegation(delegationId, this.contextWindow(), {
+        dispatchLiveDelegation(this.handlers, delegationId, this.contextWindow(), {
           action: 'steer',
           ...(message ? { request: message } : {})
         })
@@ -1038,7 +1039,7 @@ export class GeminiLiveSession implements VoiceLiveTransport {
             ]
           }
         })
-        this.handlers.onDelegation(delegationId, this.contextWindow(), { action: 'cancel' })
+        dispatchLiveDelegation(this.handlers, delegationId, this.contextWindow(), { action: 'cancel' })
         continue
       }
 

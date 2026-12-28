@@ -215,6 +215,15 @@ describe('GeminiLiveSession', () => {
     session.close()
   })
 
+  it('reports a rejected delegation without ending the call or exposing its error', async () => {
+    const { handlers, session, ws } = await startLiveSession()
+    vi.mocked(handlers.onDelegation).mockRejectedValueOnce(new Error('private detail'))
+    ws.receive({ toolCall: { functionCalls: [{ args: {}, id: 'id', name: 'ask_hermes' }] } })
+    expect(handlers.onDelegation).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(handlers.onError).toHaveBeenCalledWith('Voice delegation failed.', false))
+    session.close()
+  })
+
   it('handles ask_hermes, steer_hermes, and cancel_hermes tool calls with immediate responses', async () => {
     const { handlers, session, ws } = await startLiveSession()
 

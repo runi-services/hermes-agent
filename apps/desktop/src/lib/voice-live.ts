@@ -254,6 +254,11 @@ export interface VoiceLiveHandlers {
   onAuthFallback?: (fallback: LiveAuthFallback) => void
 }
 
+// Start immediately: a steer or cancel can arrive while the ask is still pending.
+export function dispatchLiveDelegation(handlers: VoiceLiveHandlers, ...args: Parameters<VoiceLiveHandlers['onDelegation']>): void {
+  void handlers.onDelegation(...args)?.catch(() => handlers.onError('Voice delegation failed.', false))
+}
+
 const CLOSE_TIMEOUT_MS = 15_000
 // Host candidates gather in a few ms (no STUN/TURN servers are configured) and the vendor
 // answers with what it got, so never hold the call for a full gather.

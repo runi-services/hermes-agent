@@ -312,6 +312,16 @@ describe('RealtimeSocketLiveSession (Grok Voice)', () => {
     quiet.session.close()
   })
 
+  it('reports a rejected delegation without ending the call or exposing its error', async () => {
+    installApi('')
+    const { h: handlers, session, socket } = await connect()
+    vi.mocked(handlers.onDelegation).mockRejectedValueOnce(new Error('private detail'))
+    finishCall(socket, { args: {}, callId: 'id', name: 'ask_hermes' })
+    expect(handlers.onDelegation).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(handlers.onError).toHaveBeenCalledWith('Voice delegation failed.', false))
+    session.close()
+  })
+
   it('turns ask_hermes into a delegation carrying the whole request and speaks the reply verbatim', async () => {
     installApi('')
     const { h, session, socket } = await connect()

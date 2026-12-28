@@ -12,6 +12,10 @@ import { ChatSidebar } from './ChatSidebar'
 
 const apiMocks = vi.hoisted(() => ({
   buildWsUrl: vi.fn(async () => 'ws://localhost/api/events?channel=chat-1'),
+  recordOffer: vi.fn<(profile: string | undefined, offered: boolean) => void>(),
+  getModelOptions: vi.fn(async () => ({
+    providers: [{ slug: 'test', capabilities: { model: { persistent_reasoning: true } } }]
+  })),
   getModelInfo: vi.fn(async () => ({
     capabilities: { supports_reasoning: false },
     model: 'test/model'
@@ -50,7 +54,7 @@ vi.mock('react-router', () => ({
 
 vi.mock('@/lib/api', () => ({
   HERMES_BASE_PATH: '',
-  api: { getModelInfo: apiMocks.getModelInfo },
+  api: { getModelInfo: apiMocks.getModelInfo, getModelOptions: apiMocks.getModelOptions },
   buildWsUrl: apiMocks.buildWsUrl
 }))
 vi.mock('@/lib/dashboard-auth-reload', () => ({
@@ -78,7 +82,10 @@ vi.mock('@/components/ModelReloadConfirm', () => ({
   ModelReloadConfirm: () => null
 }))
 vi.mock('@/components/ReasoningPicker', () => ({
-  ReasoningPicker: () => null
+  ReasoningPicker: ({ profile, persistentOffered }: { profile?: string; persistentOffered: boolean }) => {
+    apiMocks.recordOffer(profile, persistentOffered)
+    return null
+  }
 }))
 vi.mock('@nous-research/ui/ui/components/button', () => ({
   Button: ({ children, onClick }: { children?: ReactNode; onClick?: () => void }) => (
@@ -179,6 +186,21 @@ afterEach(async () => {
 })
 
 describe('ChatSidebar event socket', () => {
+  it('never renders the previous profile’s persistent option while the new lookup is pending', async () => {
+    const info = { model: 'model', provider: 'test', capabilities: { supports_reasoning: true } }
+    apiMocks.getModelInfo.mockResolvedValueOnce(info)
+    await render(<ChatSidebar channel="chat-1" profile="first" />)
+    expect(apiMocks.recordOffer).toHaveBeenCalledWith('first', true)
+    apiMocks.getModelInfo.mockImplementation(() => new Promise(() => {}))
+    try {
+      await act(async () => root.render(<ChatSidebar channel="chat-1" profile="second" />))
+      expect(apiMocks.recordOffer).toHaveBeenCalledWith('second', false)
+      expect(apiMocks.recordOffer).not.toHaveBeenCalledWith('second', true)
+    } finally {
+      apiMocks.getModelInfo.mockReset()
+    }
+  })
+
   it('routes loopback 4401 closes through stale-token recovery', async () => {
     await render(<ChatSidebar channel="chat-1" />)
 

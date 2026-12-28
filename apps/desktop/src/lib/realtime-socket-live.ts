@@ -13,6 +13,7 @@ import {
 } from './realtime-socket-vendors'
 import {
   chunkForCommentary,
+  dispatchLiveDelegation,
   type LiveHistoryMessage,
   type LiveTranscriptFragment,
   parseAuthFallback,
@@ -526,7 +527,7 @@ export class RealtimeSocketLiveSession implements VoiceLiveTransport {
       this.turns.requestResponse()
     }
 
-    this.handlers.onDelegation(delegationId, this.contextWindow(), {
+    dispatchLiveDelegation(this.handlers, delegationId, this.contextWindow(), {
       action: tool.action,
       ...(request ? { request } : {})
     })
